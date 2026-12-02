@@ -79,9 +79,10 @@ fn check(files: &[PathBuf]) -> Result<(), String> {
                     })
                     .sum();
                 println!(
-                    "ok    {} — {name}: {} jobs, {steps} steps",
+                    "ok    {} — {name}: {}, {}",
                     file.display(),
-                    workflow.jobs.len()
+                    plural(workflow.jobs.len(), "job"),
+                    plural(steps, "step")
                 );
             }
             Err(message) => {
@@ -145,6 +146,14 @@ fn plan(file: &Path, event: &str, git_ref: &str) -> Result<(), String> {
         .jobs()
         .filter(|entry| matches!(entry, PlanEntry::Job(_)))
         .count();
-    println!("{total} jobs");
+    println!("{}", plural(total, "job"));
     Ok(())
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
