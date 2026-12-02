@@ -1,8 +1,12 @@
 //! Ejecución de jobs de `local-ci-runner` en contenedores Docker desechables.
 //!
-//! De momento traduce las etiquetas de `runs-on` a imágenes (ADR 0002); el ciclo de vida de los
-//! contenedores llega en el siguiente incremento.
+//! Traduce las etiquetas de `runs-on` a imágenes (ADR 0002) y gestiona el ciclo de vida del
+//! contenedor de cada job; la ejecución de los pasos llega en el siguiente incremento.
 
+pub mod container;
 pub mod image;
 
+pub use container::{
+    ContainerSpec, Engine, ExecError, ImageStatus, JobContainer, ResourceLimits, WORKSPACE_DIR,
+};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};

@@ -1,0 +1,552 @@
+//! Ciclo de vida de los contenedores de los jobs: crear, arrancar y borrar siempre.
+//!
+//! Cada job tiene su contenedor desechable, creado desde la imagen que da [`crate::ImageMap`], con
+//! límites de CPU, memoria y procesos, sin privilegios ni socket de Docker y con el workspace del
+//! repo montado. Los pasos se ejecutan después dentro de él con `exec`, así que el contenedor solo
+//! tiene que quedarse vivo sin hacer nada.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bollard::Docker;
+use bollard::errors::Error as DockerError;
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
+    RemoveContainerOptionsBuilder,
+};
+use futures_util::StreamExt;
+use thiserror::Error;
+
+/// Etiqueta que marca un contenedor como de `lcr`; la limpieza nunca toca otros.
+pub const MANAGED_LABEL: &str = "lcr.managed";
+/// PID del proceso `lcr` dueño del contenedor, para no borrar los de otra ejecución viva.
+pub const OWNER_PID_LABEL: &str = "lcr.owner-pid";
+/// Nombre del job, solo para reconocerlo en `docker ps`.
+pub const JOB_LABEL: &str = "lcr.job";
+/// Dónde ve el job el checkout del repo (el mismo sitio que usa GitHub en las acciones de Docker).
+pub const WORKSPACE_DIR: &str = "/github/workspace";
+
+/// Rutas habituales del socket de Docker (normal y rootless) que un workspace nunca puede contener.
+const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
+
+#[derive(Debug, Error)]
+pub enum ExecError {
+    #[error("cannot connect to the Docker daemon: {0}")]
+    Connect(#[source] DockerError),
+    #[error("invalid resource limits: {0}")]
+    InvalidLimits(String),
+    #[error("workspace `{path}` cannot be mounted: {reason}")]
+    InvalidWorkspace { path: PathBuf, reason: String },
+    #[error("pulling image `{image}` failed: {message}")]
+    Pull { image: String, message: String },
+    #[error("docker could not {action}: {source}")]
+    Docker {
+        action: String,
+        #[source]
+        source: DockerError,
+    },
+}
+
+impl ExecError {
+    fn docker(action: impl Into<String>, source: DockerError) -> Self {
+        Self::Docker {
+            action: action.into(),
+            source,
+        }
+    }
+}
+
+/// Recursos máximos de un job. Por defecto, la mitad de un runner Linux público de GitHub (4 núcleos
+/// y 16 GB): el PC sigue siendo de uso diario mientras corren los jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Milésimas de CPU (`2000` son dos núcleos).
+    pub cpu_millis: u32,
+    pub memory_bytes: u64,
+    /// Tope de procesos, para que una bomba de `fork` no tumbe el PC.
+    pub pids: u32,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpu_millis: 2_000,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            pids: 4_096,
+        }
+    }
+}
+
+impl ResourceLimits {
+    fn validate(&self) -> Result<(), ExecError> {
+        if self.cpu_millis == 0 {
+            return Err(ExecError::InvalidLimits(
+                "cpu must be above zero".to_owned(),
+            ));
+        }
+        // Docker rechaza menos de 6 MiB; con menos tampoco arranca nada útil.
+        if self.memory_bytes < 64 * 1024 * 1024 {
+            return Err(ExecError::InvalidLimits(
+                "memory must be at least 64 MiB".to_owned(),
+            ));
+        }
+        if i64::try_from(self.memory_bytes).is_err() {
+            return Err(ExecError::InvalidLimits("memory is too large".to_owned()));
+        }
+        if self.pids == 0 {
+            return Err(ExecError::InvalidLimits(
+                "process limit must be above zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Lo necesario para crear el contenedor de un job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSpec {
+    pub image: String,
+    pub job: String,
+    /// Directorio del checkout en el host; se monta en [`WORKSPACE_DIR`].
+    pub workspace: PathBuf,
+    pub limits: ResourceLimits,
+}
+
+impl ContainerSpec {
+    pub fn new(image: impl Into<String>, job: impl Into<String>, workspace: PathBuf) -> Self {
+        Self {
+            image: image.into(),
+            job: job.into(),
+            workspace,
+            limits: ResourceLimits::default(),
+        }
+    }
+
+    /// Cuerpo de la petición de creación. Recibe el workspace ya comprobado y el PID dueño para
+    /// poder probarlo sin Docker.
+    fn create_body(
+        &self,
+        workspace: &Path,
+        owner_pid: u32,
+    ) -> Result<ContainerCreateBody, ExecError> {
+        self.limits.validate()?;
+        let memory = i64::try_from(self.limits.memory_bytes)
+            .map_err(|_| ExecError::InvalidLimits("memory is too large".to_owned()))?;
+        let labels = HashMap::from([
+            (MANAGED_LABEL.to_owned(), "true".to_owned()),
+            (OWNER_PID_LABEL.to_owned(), owner_pid.to_string()),
+            (JOB_LABEL.to_owned(), self.job.clone()),
+        ]);
+        let host_config = HostConfig {
+            privileged: Some(false),
+            // La imagen de `act` corre como root, así que esto no rompe `sudo`, pero impide que un
+            // binario setuid gane lo que el contenedor no tiene.
+            security_opt: Some(vec!["no-new-privileges".to_owned()]),
+            nano_cpus: Some(i64::from(self.limits.cpu_millis) * 1_000_000),
+            memory: Some(memory),
+            // Igual que la memoria: sin swap extra, el job no puede comerse el disco del PC.
+            memory_swap: Some(memory),
+            pids_limit: Some(i64::from(self.limits.pids)),
+            // `init` recoge los procesos huérfanos que dejan los pasos y hace que `tail` muera con
+            // la señal de parada en vez de esperar al SIGKILL.
+            init: Some(true),
+            // El borrado lo hace `lcr` explícitamente; con auto_remove competirían los dos.
+            auto_remove: Some(false),
+            mounts: Some(vec![Mount {
+                target: Some(WORKSPACE_DIR.to_owned()),
+                source: Some(workspace.to_string_lossy().into_owned()),
+                typ: Some(MountType::BIND),
+                read_only: Some(false),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        Ok(ContainerCreateBody {
+            image: Some(self.image.clone()),
+            entrypoint: Some(vec!["tail".to_owned()]),
+            cmd: Some(vec!["-f".to_owned(), "/dev/null".to_owned()]),
+            working_dir: Some(WORKSPACE_DIR.to_owned()),
+            labels: Some(labels),
+            host_config: Some(host_config),
+            ..Default::default()
+        })
+    }
+}
+
+/// Comprueba que el workspace existe, es un directorio y no deja ver el socket de Docker.
+fn checked_workspace(path: &Path) -> Result<PathBuf, ExecError> {
+    let invalid = |reason: String| ExecError::InvalidWorkspace {
+        path: path.to_owned(),
+        reason,
+    };
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| invalid(error.to_string()))?;
+    if !canonical.is_dir() {
+        return Err(invalid("it is not a directory".to_owned()));
+    }
+    for socket in docker_sockets() {
+        if socket.starts_with(&canonical) {
+            return Err(invalid(format!(
+                "it contains the Docker socket `{}`",
+                socket.display()
+            )));
+        }
+    }
+    Ok(canonical)
+}
+
+fn docker_sockets() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = DOCKER_SOCKETS.iter().map(PathBuf::from).collect();
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        candidates.push(PathBuf::from(runtime_dir).join("docker.sock"));
+    }
+    if let Some(host) = std::env::var("DOCKER_HOST").ok()
+        && let Some(path) = host.strip_prefix("unix://")
+    {
+        candidates.push(PathBuf::from(path));
+    }
+    // Se comparan las rutas reales: `/var/run` suele ser un enlace a `/run`.
+    let mut sockets = Vec::new();
+    for candidate in candidates {
+        if let Ok(real) = candidate.canonicalize() {
+            sockets.push(real);
+        }
+        sockets.push(candidate);
+    }
+    sockets
+}
+
+/// Nombre legible y único del contenedor: `lcr-<job>-<sello>`.
+fn container_name(job: &str) -> String {
+    let slug: String = job
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let slug = slug.trim_matches(|c| c == '-' || c == '.' || c == '_');
+    let slug = if slug.is_empty() { "job" } else { slug };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("lcr-{slug}-{}-{stamp:x}", std::process::id())
+}
+
+/// Si un contenedor de `lcr` está abandonado: su dueño ya no vive o la etiqueta no se entiende.
+/// Un PID reutilizado por otro proceso hace que se salte una vez; se limpia en el siguiente arranque.
+fn is_orphan(labels: &HashMap<String, String>, own_pid: u32, alive: impl Fn(u32) -> bool) -> bool {
+    match labels
+        .get(OWNER_PID_LABEL)
+        .and_then(|pid| pid.parse::<u32>().ok())
+    {
+        Some(pid) if pid == own_pid => false,
+        Some(pid) => !alive(pid),
+        None => true,
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Si hizo falta descargar la imagen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageStatus {
+    Present,
+    Pulled,
+}
+
+/// Conexión con el demonio de Docker.
+#[derive(Debug, Clone)]
+pub struct Engine {
+    docker: Docker,
+}
+
+impl Engine {
+    /// Se conecta al Docker local (respeta `DOCKER_HOST`) y comprueba que responde.
+    pub async fn connect() -> Result<Self, ExecError> {
+        let docker = Docker::connect_with_defaults().map_err(ExecError::Connect)?;
+        docker.ping().await.map_err(ExecError::Connect)?;
+        Ok(Self { docker })
+    }
+
+    /// Descarga la imagen solo si no está ya en el PC.
+    pub async fn ensure_image(&self, image: &str) -> Result<ImageStatus, ExecError> {
+        match self
+            .docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+        {
+            Ok(_) => return Ok(ImageStatus::Present),
+            Err(DockerError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {}
+            Err(error) => return Err(ExecError::docker(format!("inspect image `{image}`"), error)),
+        }
+        let options = CreateImageOptionsBuilder::default()
+            .from_image(image)
+            .build();
+        let mut progress = self.docker.create_image(Some(options), None, None);
+        while let Some(item) = progress.next().await {
+            let info = item.map_err(|error| ExecError::Pull {
+                image: image.to_owned(),
+                message: error.to_string(),
+            })?;
+            if let Some(detail) = info.error_detail {
+                return Err(ExecError::Pull {
+                    image: image.to_owned(),
+                    message: detail.message.unwrap_or_else(|| "unknown error".to_owned()),
+                });
+            }
+        }
+        Ok(ImageStatus::Pulled)
+    }
+
+    /// Crea y arranca el contenedor del job. Si falla el arranque, lo borra antes de devolver
+    /// el error: nunca queda un contenedor a medias.
+    pub async fn start(&self, spec: &ContainerSpec) -> Result<JobContainer, ExecError> {
+        let workspace = checked_workspace(&spec.workspace)?;
+        let body = spec.create_body(&workspace, std::process::id())?;
+        let name = container_name(&spec.job);
+        let options = CreateContainerOptionsBuilder::default().name(&name).build();
+        let created = self
+            .docker
+            .create_container(Some(options), body)
+            .await
+            .map_err(|error| {
+                ExecError::docker(format!("create container for `{}`", spec.job), error)
+            })?;
+        let container = JobContainer {
+            docker: self.docker.clone(),
+            id: created.id,
+            name,
+            removed: false,
+        };
+        if let Err(error) = self
+            .docker
+            .start_container(
+                &container.id,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+        {
+            let start_error =
+                ExecError::docker(format!("start container `{}`", container.name), error);
+            // El error del arranque es el que importa; si el borrado también falla, lo recoge
+            // la limpieza de huérfanos del siguiente arranque.
+            let _cleanup = container.remove().await;
+            return Err(start_error);
+        }
+        Ok(container)
+    }
+
+    /// Borra los contenedores de `lcr` cuyo dueño ya no existe (proceso muerto, apagón,
+    /// `kill -9`). Devuelve cuántos ha borrado.
+    pub async fn remove_orphans(&self) -> Result<usize, ExecError> {
+        let filters = HashMap::from([("label", vec![format!("{MANAGED_LABEL}=true")])]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = self
+            .docker
+            .list_containers(Some(options))
+            .await
+            .map_err(|error| ExecError::docker("list lcr containers", error))?;
+        let own_pid = std::process::id();
+        let mut removed = 0;
+        for summary in containers {
+            let labels = summary.labels.unwrap_or_default();
+            let Some(id) = summary.id else { continue };
+            if !is_orphan(&labels, own_pid, process_alive) {
+                continue;
+            }
+            force_remove(&self.docker, &id).await?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
+async fn force_remove(docker: &Docker, id: &str) -> Result<(), ExecError> {
+    let options = RemoveContainerOptionsBuilder::default()
+        .force(true)
+        .v(true)
+        .build();
+    match docker.remove_container(id, Some(options)).await {
+        // Ya no existe: el objetivo (que no quede) está cumplido.
+        Ok(())
+        | Err(DockerError::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(error) => Err(ExecError::docker(format!("remove container `{id}`"), error)),
+    }
+}
+
+/// Contenedor de un job en marcha. Hay que llamar a [`JobContainer::remove`]; si se suelta sin
+/// hacerlo (error con `?`, cancelación de la tarea), el `Drop` lanza el borrado en segundo plano.
+#[derive(Debug)]
+pub struct JobContainer {
+    docker: Docker,
+    id: String,
+    name: String,
+    removed: bool,
+}
+
+impl JobContainer {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Para el contenedor y lo borra junto con sus volúmenes anónimos.
+    pub async fn remove(mut self) -> Result<(), ExecError> {
+        self.removed = true;
+        force_remove(&self.docker, &self.id).await
+    }
+}
+
+impl Drop for JobContainer {
+    fn drop(&mut self) {
+        if self.removed {
+            return;
+        }
+        // Sin runtime (el proceso está cerrando) no se puede hacer nada aquí: lo borra la
+        // limpieza de huérfanos del siguiente arranque.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let docker = self.docker.clone();
+            let id = std::mem::take(&mut self.id);
+            runtime.spawn(async move {
+                let _cleanup = force_remove(&docker, &id).await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> ContainerSpec {
+        ContainerSpec::new("alpine:3", "Build (ubuntu-latest)", PathBuf::from("/tmp"))
+    }
+
+    #[test]
+    fn body_is_unprivileged_limited_and_labelled() {
+        let body = spec()
+            .create_body(Path::new("/home/juan/repo"), 4242)
+            .expect("valid body");
+        let host = body.host_config.expect("host config");
+        assert_eq!(host.privileged, Some(false));
+        assert_eq!(host.nano_cpus, Some(2_000_000_000));
+        assert_eq!(host.memory, Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(host.memory_swap, host.memory);
+        assert_eq!(host.pids_limit, Some(4_096));
+        assert_eq!(host.auto_remove, Some(false));
+        assert_eq!(host.binds, None);
+        let mounts = host.mounts.expect("mounts");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source.as_deref(), Some("/home/juan/repo"));
+        assert_eq!(mounts[0].target.as_deref(), Some(WORKSPACE_DIR));
+        let labels = body.labels.expect("labels");
+        assert_eq!(labels[MANAGED_LABEL], "true");
+        assert_eq!(labels[OWNER_PID_LABEL], "4242");
+        assert_eq!(labels[JOB_LABEL], "Build (ubuntu-latest)");
+        assert_eq!(body.working_dir.as_deref(), Some(WORKSPACE_DIR));
+    }
+
+    #[test]
+    fn invalid_limits_are_rejected() {
+        for limits in [
+            ResourceLimits {
+                cpu_millis: 0,
+                ..ResourceLimits::default()
+            },
+            ResourceLimits {
+                memory_bytes: 1024,
+                ..ResourceLimits::default()
+            },
+            ResourceLimits {
+                memory_bytes: u64::MAX,
+                ..ResourceLimits::default()
+            },
+            ResourceLimits {
+                pids: 0,
+                ..ResourceLimits::default()
+            },
+        ] {
+            let mut spec = spec();
+            spec.limits = limits;
+            assert!(matches!(
+                spec.create_body(Path::new("/tmp"), 1),
+                Err(ExecError::InvalidLimits(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn workspace_must_be_an_existing_directory() {
+        assert!(matches!(
+            checked_workspace(Path::new("/definitely/not/here")),
+            Err(ExecError::InvalidWorkspace { .. })
+        ));
+        assert!(checked_workspace(&std::env::temp_dir()).is_ok());
+    }
+
+    #[test]
+    fn workspace_cannot_expose_the_docker_socket() {
+        for path in ["/", "/run", "/var"] {
+            if DOCKER_SOCKETS
+                .iter()
+                .any(|socket| Path::new(socket).exists())
+            {
+                assert!(
+                    matches!(
+                        checked_workspace(Path::new(path)),
+                        Err(ExecError::InvalidWorkspace { .. })
+                    ),
+                    "{path} should be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn container_names_are_docker_safe() {
+        let name = container_name("Build (ubuntu-latest, 3.12)");
+        assert!(
+            name.starts_with("lcr-build--ubuntu-latest--3.12-"),
+            "{name}"
+        );
+        assert!(
+            name.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        );
+        assert!(container_name("¿¿??").starts_with("lcr-job-"));
+    }
+
+    #[test]
+    fn orphans_are_containers_whose_owner_is_gone() {
+        let labels = |pid: &str| HashMap::from([(OWNER_PID_LABEL.to_owned(), pid.to_owned())]);
+        assert!(!is_orphan(&labels("10"), 10, |_| false));
+        assert!(!is_orphan(&labels("20"), 10, |_| true));
+        assert!(is_orphan(&labels("20"), 10, |_| false));
+        assert!(is_orphan(&labels("not-a-pid"), 10, |_| true));
+        assert!(is_orphan(&HashMap::new(), 10, |_| true));
+    }
+}
