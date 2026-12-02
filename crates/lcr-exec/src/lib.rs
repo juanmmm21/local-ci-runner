@@ -23,7 +23,7 @@ pub use context::{
 pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};
 pub use shell::{ShellCommand, ShellError};
-pub use step::{StepRun, prepare_job_files, run_step};
+pub use step::{FILE_COMMANDS_READ_LIMIT, StepRun, prepare_job_files, run_step};
 pub use workflow_commands::{
     Annotation, AnnotationLevel, CommandProcessor, LogEntry, MASK, Masker,
 };

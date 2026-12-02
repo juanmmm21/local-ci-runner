@@ -1,18 +1,41 @@
-//! Ejecución de un paso `run` ya preparado dentro del contenedor del job.
+//! Ejecución de un paso `run` ya preparado dentro del contenedor del job: ficheros de comandos,
+//! comandos de flujo en el log y enmascarado.
 
-use crate::container::{ExecError, ExecRequest, JobContainer, OutputLine, OutputStream};
+use crate::container::{ExecError, ExecRequest, FileToWrite, JobContainer};
 use crate::context::{EVENT_PATH, PreparedStep, RunInfo};
+use crate::file_commands::{FileCommand, FileCommands};
+use crate::workflow_commands::{Annotation, AnnotationLevel, CommandProcessor, LogEntry, Masker};
 
-/// Resultado de un paso: su código de salida y el log completo.
+/// Tope de lo que se lee de los ficheros de comandos de un paso. GitHub no pone uno general
+/// (solo el del resumen), pero aquí se leen en memoria y un paso no puede tumbar el runner.
+pub const FILE_COMMANDS_READ_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Resultado de un paso.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepRun {
     pub exit_code: i64,
-    pub log: Vec<OutputLine>,
+    /// Log ya procesado y enmascarado.
+    pub log: Vec<LogEntry>,
+    /// Lo que dejó en sus ficheros de comandos (con las salidas y el estado del `set-output` y
+    /// `save-state` antiguos incluidos; si coinciden, manda el fichero). El resumen va
+    /// enmascarado.
+    pub commands: FileCommands,
+    /// Algún comando falló (fichero mal escrito, comando desactivado): el paso falla aunque el
+    /// proceso termine con 0, como en GitHub.
+    pub command_failed: bool,
 }
 
 impl StepRun {
     pub fn succeeded(&self) -> bool {
-        self.exit_code == 0
+        self.exit_code == 0 && !self.command_failed
+    }
+
+    /// Anotaciones del paso para el check run.
+    pub fn annotations(&self) -> impl Iterator<Item = &Annotation> {
+        self.log.iter().filter_map(|entry| match entry {
+            LogEntry::Annotation(annotation) => Some(annotation),
+            _ => None,
+        })
     }
 }
 
@@ -26,12 +49,14 @@ pub async fn prepare_job_files(container: &JobContainer, run: &RunInfo) -> Resul
     container.write_file(EVENT_PATH, &event, 0o644).await
 }
 
-/// Escribe el script del paso y lo lanza con su shell. `on_line` recibe la salida en directo; el
-/// log entero vuelve también en el resultado.
+/// Escribe el script del paso y sus ficheros de comandos vacíos, lo lanza con su shell y lee
+/// después lo que dejó. `on_entry` recibe el log procesado en directo; entero vuelve también en
+/// el resultado. `masker` es del job: las máscaras de este paso valen para los siguientes.
 pub async fn run_step(
     container: &JobContainer,
     step: &PreparedStep,
-    mut on_line: impl FnMut(&OutputLine),
+    masker: &mut Masker,
+    mut on_entry: impl FnMut(&LogEntry),
 ) -> Result<StepRun, ExecError> {
     let env: Vec<(String, String)> = step
         .env
@@ -39,6 +64,10 @@ pub async fn run_step(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let mut log = Vec::new();
+    let mut push = |entry: LogEntry, log: &mut Vec<LogEntry>| {
+        on_entry(&entry);
+        log.push(entry);
+    };
 
     // Docker daría un error de `chdir` poco claro; GitHub falla el paso diciendo qué directorio
     // falta, y eso es lo que se reproduce.
@@ -58,21 +87,41 @@ pub async fn run_step(
         )
         .await?;
     if exists != 0 {
-        let line = OutputLine {
-            stream: OutputStream::Stderr,
-            text: format!(
-                "working directory `{}` does not exist",
-                step.working_directory
-            ),
-        };
-        on_line(&line);
-        log.push(line);
-        return Ok(StepRun { exit_code: 1, log });
+        let message = format!(
+            "working directory `{}` does not exist",
+            masker.mask(&step.working_directory)
+        );
+        push(
+            LogEntry::Annotation(Annotation::runner(AnnotationLevel::Error, message)),
+            &mut log,
+        );
+        return Ok(StepRun {
+            exit_code: 1,
+            log,
+            commands: FileCommands::default(),
+            command_failed: false,
+        });
     }
 
-    container
-        .write_file(&step.script_path, step.script.as_bytes(), 0o755)
-        .await?;
+    let command_paths: Vec<String> = FileCommand::ALL
+        .iter()
+        .map(|command| command.path(step.index))
+        .collect();
+    let mut files = vec![FileToWrite {
+        path: &step.script_path,
+        contents: step.script.as_bytes(),
+        mode: 0o755,
+    }];
+    // Escribibles por cualquiera: si un paso cambia de usuario con `sudo -u`, tiene que poder
+    // seguir usando `GITHUB_ENV` y compañía.
+    files.extend(command_paths.iter().map(|path| FileToWrite {
+        path,
+        contents: b"",
+        mode: 0o666,
+    }));
+    container.write_files(&files).await?;
+
+    let mut processor = CommandProcessor::new(masker);
     let exit_code = container
         .exec(
             &ExecRequest {
@@ -81,10 +130,53 @@ pub async fn run_step(
                 working_dir: &step.working_directory,
             },
             |line| {
-                on_line(&line);
-                log.push(line);
+                for entry in processor.process(line) {
+                    push(entry, &mut log);
+                }
             },
         )
         .await?;
-    Ok(StepRun { exit_code, log })
+
+    // Se leen aunque el paso haya fallado: lo escrito antes del fallo vale, como en GitHub.
+    let written = container
+        .read_dir_files(&FileCommand::dir(step.index), FILE_COMMANDS_READ_LIMIT)
+        .await?;
+    let (file_commands, errors) = FileCommands::parse(&written);
+    for error in errors {
+        processor.fail();
+        push(
+            LogEntry::Annotation(Annotation::runner(
+                AnnotationLevel::Error,
+                format!("unable to process file command: {error}"),
+            )),
+            &mut log,
+        );
+    }
+
+    let FileCommands {
+        env,
+        outputs,
+        path,
+        summary,
+        state,
+    } = file_commands;
+    let mut all_outputs = processor.outputs().clone();
+    all_outputs.extend(outputs);
+    let mut all_state = processor.state().clone();
+    all_state.extend(state);
+    let command_failed = processor.failed();
+    let commands = FileCommands {
+        env,
+        outputs: all_outputs,
+        path,
+        summary: summary.map(|summary| masker.mask(&summary)),
+        state: all_state,
+    };
+
+    Ok(StepRun {
+        exit_code,
+        log,
+        commands,
+        command_failed,
+    })
 }
