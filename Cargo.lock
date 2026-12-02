@@ -150,6 +150,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lcr-exec"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "lcr-workflow"
 version = "0.1.0"
 dependencies = [
