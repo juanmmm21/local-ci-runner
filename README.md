@@ -25,6 +25,7 @@ A run goes through the same stages GitHub uses:
 3. **Expand** each job's matrix with the contexts known before the run starts (`github`, `inputs`, `vars`) and name each resulting job the way GitHub names its check (`test (ubuntu-latest, 3.13)`, or the rendered `name:` if it uses expressions). `runs-on` is resolved per combination.
 4. **Defer** whatever depends on the outputs of an earlier job; it is expanded again with the `needs` context once those jobs finish.
 5. **Place** each job on a container image chosen from its `runs-on` labels. A job no image can honestly stand in for is marked unsupported with its reason instead of being run somewhere it was not written for.
+6. **Sandbox** each job in its own disposable container, talking to the Docker daemon through its API (`bollard`), never the `docker` binary. The container is unprivileged with `no-new-privileges`, capped in CPU, memory (no extra swap) and process count, and sees only the repository checkout, mounted at `/github/workspace`; a workspace that would expose the Docker socket is refused. Removal is guaranteed: explicitly when the job ends, in the background if the job's task is dropped or cancelled, and, if the process itself dies, by a sweep on the next start that removes every `lcr`-labelled container whose owning process is gone, while leaving those of a concurrent `lcr` alone.
 
 The design decisions behind the runner as a whole (interpreting workflows instead of wrapping the official runner, polling the REST API with conditional requests instead of exposing a webhook endpoint from a home network, and reporting through check runs signed by a GitHub App, the only kind of client allowed to write them) are recorded in [`docs/decisions/`](docs/decisions/).
 
@@ -42,7 +43,8 @@ local-ci-runner/
 │   │   ├── src/graph.rs          job stages from `needs`, cycle detection
 │   │   └── src/plan.rs           run plan: jobs, check names, runs-on, deferred matrices
 │   ├── lcr-exec/                 job execution in Docker
-│   │   └── src/image.rs          runs-on labels → container images
+│   │   ├── src/image.rs          runs-on labels → container images
+│   │   └── src/container.rs      job container lifecycle: limits, workspace mount, cleanup
 │   └── lcr-cli/                  the `lcr` binary
 ├── docs/decisions/               architecture decision records
 └── tests/fixtures/               real workflows from public repositories
@@ -132,6 +134,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored` (they pull `alpine:3`, a few megabytes).
 
 The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: malformed input is always an error value, never a panic, and the expression parser caps nesting depth so hostile input cannot overflow the stack. CI runs the three commands above and then validates its own workflow and every fixture with `lcr check`.
 
