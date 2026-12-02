@@ -24,6 +24,7 @@ A run goes through the same stages GitHub uses:
 2. **Order** the jobs by `needs` into stages. Jobs within a stage are independent and can run in parallel; stages keep the order of the YAML so the plan is always the same.
 3. **Expand** each job's matrix with the contexts known before the run starts (`github`, `inputs`, `vars`) and name each resulting job the way GitHub names its check (`test (ubuntu-latest, 3.13)`, or the rendered `name:` if it uses expressions). `runs-on` is resolved per combination.
 4. **Defer** whatever depends on the outputs of an earlier job; it is expanded again with the `needs` context once those jobs finish.
+5. **Place** each job on a container image chosen from its `runs-on` labels. A job no image can honestly stand in for is marked unsupported with its reason instead of being run somewhere it was not written for.
 
 The design decisions behind the runner as a whole (interpreting workflows instead of wrapping the official runner, polling the REST API with conditional requests instead of exposing a webhook endpoint from a home network, and reporting through check runs signed by a GitHub App, the only kind of client allowed to write them) are recorded in [`docs/decisions/`](docs/decisions/).
 
@@ -40,6 +41,8 @@ local-ci-runner/
 │   │   ├── src/matrix.rs         strategy.matrix expansion
 │   │   ├── src/graph.rs          job stages from `needs`, cycle detection
 │   │   └── src/plan.rs           run plan: jobs, check names, runs-on, deferred matrices
+│   ├── lcr-exec/                 job execution in Docker
+│   │   └── src/image.rs          runs-on labels → container images
 │   └── lcr-cli/                  the `lcr` binary
 ├── docs/decisions/               architecture decision records
 └── tests/fixtures/               real workflows from public repositories
@@ -79,18 +82,20 @@ error cycle.yml: jobs depend on each other in a cycle: a -> b -> a
 $ lcr plan tests/fixtures/bplus-tree-native-wheels.yml
 native wheels
 stage 1
-  build (ubuntu-latest, x86_64)  [ubuntu-latest]
-  build (macos-14, aarch64)  [macos-14]
-  lint  [ubuntu-latest]
+  build (ubuntu-latest, x86_64)  [ubuntu-latest] on catthehacker/ubuntu:act-24.04
+  build (macos-14, aarch64)  [macos-14] unsupported: `macos-14` needs a macOS runner, which only runs on Apple hardware
+  lint  [ubuntu-latest] on catthehacker/ubuntu:act-24.04
 stage 2
-  test (ubuntu-latest, 3.11)  [ubuntu-latest]
-  test (ubuntu-latest, 3.13)  [ubuntu-latest]
-  test (macos-14, 3.11)  [macos-14]
-  test (macos-14, 3.13)  [macos-14]
-7 jobs
+  test (ubuntu-latest, 3.11)  [ubuntu-latest] on catthehacker/ubuntu:act-24.04
+  test (ubuntu-latest, 3.13)  [ubuntu-latest] on catthehacker/ubuntu:act-24.04
+  test (macos-14, 3.11)  [macos-14] unsupported: `macos-14` needs a macOS runner, which only runs on Apple hardware
+  test (macos-14, 3.13)  [macos-14] unsupported: `macos-14` needs a macOS runner, which only runs on Apple hardware
+7 jobs (3 unsupported)
 ```
 
 `--event` and `--ref` set the triggering event and Git ref (`push` and `refs/heads/main` by default); if the event is not one of the workflow's triggers, `lcr` says so before planning.
+
+Each job shows the container image it will run on. `ubuntu-latest` and `ubuntu-24.04` map to `catthehacker/ubuntu:act-24.04` and `ubuntu-22.04` to `catthehacker/ubuntu:act-22.04`: images that mirror GitHub's Ubuntu runners closely enough for the common actions at about 570 MB instead of the 19 GB of a full replica. `--image LABEL=IMAGE` (repeatable) points any label at another image, for example one pinned by digest. Labels are matched case-insensitively, as GitHub does. Jobs that ask for macOS, Windows, ARM or `self-hosted` machines are reported as unsupported with the reason, never run on something else.
 
 ## Programmatic use
 
