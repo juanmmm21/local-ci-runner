@@ -1,0 +1,20 @@
+[package]
+name = "lcr-cli"
+description = "lcr: run GitHub Actions workflows on your own machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lcr"
+path = "src/main.rs"
+
+[dependencies]
+lcr-workflow.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
