@@ -5,8 +5,11 @@
 
 mod error;
 pub mod expr;
+pub mod graph;
+pub mod matrix;
 pub mod model;
 mod parse;
+pub mod plan;
 
 pub use error::WorkflowError;
 pub use model::*;
