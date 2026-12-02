@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build wasm
+        run: npm run wasm
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      # Solo Chromium y sin dependencias del sistema extra: el ejecutor de Ubuntu ya las trae.
+      - name: Install Playwright browser
+        run: npx playwright install chromium --only-shell
+
+      - name: UI tests
+        run: npm run e2e
+
+      # La web publicada vive en mrtz.app/rvscope/: el mismo build con la ruta base cambiada. El
+      # portfolio la descarga de la release `web` al desplegarse.
+      - name: Build for mrtz.app/rvscope
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: RVSCOPE_BASE=/rvscope/ npx vite build --outDir dist-site --emptyOutDir
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: site
+          path: web/dist-site
+          retention-days: 1
+
+  # Solo publica si pasan Rust y la web: la release `web` siempre es un build que pasó la CI.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [rust, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+
+      - name: Package
+        run: |
+          echo "$GITHUB_SHA" > site/COMMIT
+          tar -czf rvscope-web.tar.gz -C site .
+
+      # Una sola release que se rehace en cada push: la etiqueta `web` se mueve al commit publicado
+      # y el paquete se sustituye, así la URL de descarga no cambia nunca.
+      - name: Publish the web release
+        run: |
+          git tag -f web "$GITHUB_SHA"
+          git push -f origin refs/tags/web
+          if ! gh release view web > /dev/null 2>&1; then
+            gh release create web --title "Web build" --latest=false \
+              --notes "Static build of the web app served at https://mrtz.app/rvscope/, rebuilt from every push to main that passes CI. The commit is in the COMMIT file inside the archive."
+          fi
+          gh release upload web rvscope-web.tar.gz --clobber
