@@ -1,3 +1,6 @@
+// Los helpers de los tests de integración no llevan #[test], así que el permiso de clippy.toml no les llega.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use lcr_workflow::{
     ActionRef, BoolOrExpr, JobBody, Matrix, MatrixDimension, NumberOrExpr, Permissions,
     ReusableSecrets, RunsOn, StepAction, WorkflowError, parse_action_ref, parse_workflow,
