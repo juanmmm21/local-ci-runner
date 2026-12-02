@@ -6,9 +6,11 @@
 
 pub mod container;
 pub mod context;
+pub mod file_commands;
 pub mod image;
 pub mod shell;
 pub mod step;
+pub mod workflow_commands;
 
 pub use container::{
     ContainerSpec, Engine, ExecError, ExecRequest, ImageStatus, JobContainer, OutputLine,
@@ -18,6 +20,10 @@ pub use context::{
     JobEnvironment, MatrixPosition, PreparedStep, RunInfo, StepConclusion, StepError, StepRecord,
     StepsState,
 };
+pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};
 pub use shell::{ShellCommand, ShellError};
 pub use step::{StepRun, prepare_job_files, run_step};
+pub use workflow_commands::{
+    Annotation, AnnotationLevel, CommandProcessor, LogEntry, MASK, Masker,
+};
