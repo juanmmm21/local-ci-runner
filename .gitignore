@@ -1,0 +1,31 @@
+# Compilación de Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Datos locales del runner (cola, logs, cachés y configuración con secretos)
+/.lcr/
+*.db
+*.db-journal
+config.local.toml
+
+# Claves privadas de la GitHub App
+*.pem
+
+# Configuración de editor / SO
+.vscode/
+.idea/
+.DS_Store
+
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Archivos de contexto para el asistente de IA (nunca se suben al repo)
+AGENTS.md
+CLAUDE.md
+START_HERE.md
+
+# Notas internas de handoff (nunca en git)
+PROGRESS.md
