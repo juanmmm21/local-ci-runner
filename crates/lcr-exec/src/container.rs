@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bollard::Docker;
+use bollard::body_full;
+use bollard::container::LogOutput;
 use bollard::errors::Error as DockerError;
+use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    RemoveContainerOptionsBuilder,
+    RemoveContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 use thiserror::Error;
@@ -41,6 +44,10 @@ pub enum ExecError {
     InvalidWorkspace { path: PathBuf, reason: String },
     #[error("pulling image `{image}` failed: {message}")]
     Pull { image: String, message: String },
+    #[error("cannot write `{path}` into the container: {reason}")]
+    WriteFile { path: String, reason: String },
+    #[error("docker did not report the exit code of `{0}`")]
+    MissingExitCode(String),
     #[error("docker could not {action}: {source}")]
     Docker {
         action: String,
@@ -421,6 +428,200 @@ impl JobContainer {
     }
 }
 
+impl JobContainer {
+    /// Escribe un fichero dentro del contenedor (creando los directorios que falten). Va por la
+    /// API de copia de Docker y no por el workspace montado, así que no ensucia el checkout.
+    pub async fn write_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        mode: u32,
+    ) -> Result<(), ExecError> {
+        let archive = single_file_tar(path, contents, mode)?;
+        let options = UploadToContainerOptionsBuilder::default().path("/").build();
+        self.docker
+            .upload_to_container(&self.id, Some(options), body_full(archive.into()))
+            .await
+            .map_err(|error| ExecError::docker(format!("write `{path}`"), error))
+    }
+
+    /// Ejecuta una orden dentro del contenedor y devuelve su código de salida. La salida llega
+    /// línea a línea a `on_line` mientras se produce.
+    pub async fn exec(
+        &self,
+        request: &ExecRequest<'_>,
+        mut on_line: impl FnMut(OutputLine),
+    ) -> Result<i64, ExecError> {
+        let command = request.argv.first().cloned().unwrap_or_default();
+        let options = CreateExecOptions {
+            cmd: Some(request.argv.to_vec()),
+            env: Some(
+                request
+                    .env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect(),
+            ),
+            working_dir: Some(request.working_dir.to_owned()),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            attach_stdin: Some(false),
+            // Sin TTY Docker separa stdout y stderr, y los colores ANSI siguen llegando igual
+            // si el programa los fuerza.
+            tty: Some(false),
+            ..Default::default()
+        };
+        let created = self
+            .docker
+            .create_exec(&self.id, options)
+            .await
+            .map_err(|error| ExecError::docker(format!("create exec `{command}`"), error))?;
+        let started = self
+            .docker
+            .start_exec(
+                &created.id,
+                Some(StartExecOptions {
+                    detach: false,
+                    tty: false,
+                    // Líneas largas (JSON minificado, barras de progreso) no se cortan en trozos.
+                    output_capacity: Some(1024 * 1024),
+                }),
+            )
+            .await
+            .map_err(|error| ExecError::docker(format!("start exec `{command}`"), error))?;
+        if let StartExecResults::Attached { mut output, .. } = started {
+            let mut lines = LineSplitter::default();
+            while let Some(chunk) = output.next().await {
+                let chunk = chunk.map_err(|error| {
+                    ExecError::docker(format!("read output of `{command}`"), error)
+                })?;
+                match chunk {
+                    LogOutput::StdOut { message } | LogOutput::Console { message } => {
+                        lines.push(OutputStream::Stdout, &message, &mut on_line);
+                    }
+                    LogOutput::StdErr { message } => {
+                        lines.push(OutputStream::Stderr, &message, &mut on_line);
+                    }
+                    LogOutput::StdIn { .. } => {}
+                }
+            }
+            lines.finish(&mut on_line);
+        }
+        self.exit_code(&created.id, &command).await
+    }
+
+    /// El flujo de salida se cierra un instante antes de que Docker apunte el código de salida;
+    /// se espera un poco a que deje de figurar como en marcha.
+    async fn exit_code(&self, exec_id: &str, command: &str) -> Result<i64, ExecError> {
+        for _ in 0..100 {
+            let inspected =
+                self.docker.inspect_exec(exec_id).await.map_err(|error| {
+                    ExecError::docker(format!("inspect exec `{command}`"), error)
+                })?;
+            if inspected.running != Some(true) {
+                return inspected
+                    .exit_code
+                    .ok_or_else(|| ExecError::MissingExitCode(command.to_owned()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(ExecError::MissingExitCode(command.to_owned()))
+    }
+}
+
+/// Una orden para [`JobContainer::exec`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExecRequest<'a> {
+    pub argv: &'a [String],
+    pub env: &'a [(String, String)],
+    pub working_dir: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Una línea de la salida de un proceso, sin el salto final.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputLine {
+    pub stream: OutputStream,
+    pub text: String,
+}
+
+/// Junta los trozos que manda Docker en líneas completas, por separado para cada flujo.
+#[derive(Debug, Default)]
+struct LineSplitter {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl LineSplitter {
+    fn push(&mut self, stream: OutputStream, bytes: &[u8], on_line: &mut impl FnMut(OutputLine)) {
+        let buffer = match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
+        };
+        buffer.extend_from_slice(bytes);
+        while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=newline).collect();
+            on_line(OutputLine {
+                stream,
+                text: decode_line(&line[..newline]),
+            });
+        }
+    }
+
+    fn finish(&mut self, on_line: &mut impl FnMut(OutputLine)) {
+        for (stream, buffer) in [
+            (OutputStream::Stdout, &mut self.stdout),
+            (OutputStream::Stderr, &mut self.stderr),
+        ] {
+            if !buffer.is_empty() {
+                on_line(OutputLine {
+                    stream,
+                    text: decode_line(buffer),
+                });
+                buffer.clear();
+            }
+        }
+    }
+}
+
+/// Texto de una línea: bytes no UTF-8 se sustituyen y se quita el `\r` de los finales Windows.
+fn decode_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.strip_suffix('\r').unwrap_or(&text).to_owned()
+}
+
+/// Un tar con un solo fichero en la ruta absoluta `path`, para subirlo a `/`.
+fn single_file_tar(path: &str, contents: &[u8], mode: u32) -> Result<Vec<u8>, ExecError> {
+    let write_error = |reason: String| ExecError::WriteFile {
+        path: path.to_owned(),
+        reason,
+    };
+    let relative = path.trim_start_matches('/');
+    if relative.is_empty() || !path.starts_with('/') {
+        return Err(write_error("the path must be absolute".to_owned()));
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_size(contents.len() as u64);
+    header.set_mode(mode);
+    let mtime = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    header.set_mtime(mtime);
+    let mut builder = tar::Builder::new(Vec::new());
+    builder
+        .append_data(&mut header, relative, contents)
+        .map_err(|error| write_error(error.to_string()))?;
+    builder
+        .into_inner()
+        .map_err(|error| write_error(error.to_string()))
+}
+
 impl Drop for JobContainer {
     fn drop(&mut self) {
         if self.removed {
@@ -538,6 +739,46 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
         );
         assert!(container_name("¿¿??").starts_with("lcr-job-"));
+    }
+
+    #[test]
+    fn output_is_split_into_lines_per_stream() {
+        let mut splitter = LineSplitter::default();
+        let mut lines = Vec::new();
+        let mut collect = |line: OutputLine| lines.push((line.stream, line.text));
+        splitter.push(OutputStream::Stdout, b"hel", &mut collect);
+        splitter.push(OutputStream::Stderr, b"oops\r\n", &mut collect);
+        splitter.push(OutputStream::Stdout, b"lo\nwor", &mut collect);
+        splitter.push(OutputStream::Stdout, b"ld \xff", &mut collect);
+        splitter.finish(&mut collect);
+        assert_eq!(
+            lines,
+            [
+                (OutputStream::Stderr, "oops".to_owned()),
+                (OutputStream::Stdout, "hello".to_owned()),
+                (OutputStream::Stdout, "world \u{fffd}".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn files_are_packed_with_their_absolute_path() {
+        let archive =
+            single_file_tar("/github/runner_temp/step-0.sh", b"echo hi", 0o644).expect("archive");
+        let mut reader = tar::Archive::new(archive.as_slice());
+        let entries: Vec<(String, u64)> = reader
+            .entries()
+            .expect("entries")
+            .map(|entry| {
+                let entry = entry.expect("entry");
+                (
+                    entry.path().expect("path").display().to_string(),
+                    entry.header().size().expect("size"),
+                )
+            })
+            .collect();
+        assert_eq!(entries, [("github/runner_temp/step-0.sh".to_owned(), 7)]);
+        assert!(single_file_tar("relative", b"", 0o644).is_err());
     }
 
     #[test]
