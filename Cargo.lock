@@ -146,6 +146,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "lcr-workflow",
+ "serde_json",
 ]
 
 [[package]]

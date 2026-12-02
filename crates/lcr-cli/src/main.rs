@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use lcr_workflow::{JobBody, RunsOn, Workflow, parse_workflow};
+use lcr_workflow::expr::{Contexts, ExprValue};
+use lcr_workflow::graph::job_stages;
+use lcr_workflow::plan::{PlanEntry, plan_workflow};
+use lcr_workflow::{JobBody, Workflow, parse_workflow};
 
 /// Run GitHub Actions workflows on your own machine.
 #[derive(Debug, Parser)]
@@ -14,76 +17,134 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Parse and validate workflow files, printing their jobs.
+    /// Parse and validate workflow files: structure, job graph and action references.
     Check {
         /// Workflow files to check.
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Show the jobs a workflow would run, stage by stage, with matrices expanded.
+    Plan {
+        /// Workflow file to plan.
+        file: PathBuf,
+        /// Event that triggers the run.
+        #[arg(long, default_value = "push")]
+        event: String,
+        /// Git ref of the run.
+        #[arg(long = "ref", default_value = "refs/heads/main")]
+        git_ref: String,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
+    let result = match cli.command {
         Command::Check { files } => check(&files),
+        Command::Plan {
+            file,
+            event,
+            git_ref,
+        } => plan(&file, &event, &git_ref),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn check(files: &[PathBuf]) -> ExitCode {
+fn load(file: &Path) -> Result<Workflow, String> {
+    let source = std::fs::read_to_string(file)
+        .map_err(|error| format!("{}: cannot read file: {error}", file.display()))?;
+    let workflow =
+        parse_workflow(&source).map_err(|error| format!("{}: {error}", file.display()))?;
+    job_stages(&workflow).map_err(|error| format!("{}: {error}", file.display()))?;
+    Ok(workflow)
+}
+
+fn check(files: &[PathBuf]) -> Result<(), String> {
     let mut failures = 0usize;
     for file in files {
-        let source = match std::fs::read_to_string(file) {
-            Ok(source) => source,
-            Err(error) => {
-                eprintln!("{}: cannot read file: {error}", file.display());
-                failures += 1;
-                continue;
+        match load(file) {
+            Ok(workflow) => {
+                let name = workflow.name.as_deref().unwrap_or("(unnamed)");
+                let steps: usize = workflow
+                    .jobs
+                    .values()
+                    .map(|job| match &job.body {
+                        JobBody::Steps(steps) => steps.len(),
+                        JobBody::Reusable { .. } => 0,
+                    })
+                    .sum();
+                println!(
+                    "ok    {} — {name}: {} jobs, {steps} steps",
+                    file.display(),
+                    workflow.jobs.len()
+                );
             }
-        };
-        match parse_workflow(&source) {
-            Ok(workflow) => print_summary(file, &workflow),
-            Err(error) => {
-                eprintln!("{}: {error}", file.display());
+            Err(message) => {
+                eprintln!("error {message}");
                 failures += 1;
             }
         }
     }
     if failures == 0 {
-        ExitCode::SUCCESS
+        Ok(())
     } else {
-        ExitCode::FAILURE
+        Err(format!(
+            "{failures} of {} workflows have errors",
+            files.len()
+        ))
     }
 }
 
-fn print_summary(file: &std::path::Path, workflow: &Workflow) {
-    let name = workflow.name.as_deref().unwrap_or("(unnamed)");
-    let events: Vec<&str> = workflow.on.events.keys().map(String::as_str).collect();
-    println!(
-        "{}: ok — {name} [on: {}]",
-        file.display(),
-        events.join(", ")
-    );
-    for job in workflow.jobs.values() {
-        let target = match &job.runs_on {
-            RunsOn::Labels(labels) => labels.join(", "),
-            RunsOn::Expr(expr) => expr.clone(),
-            RunsOn::Group { group, labels } => {
-                format!(
-                    "group {} {}",
-                    group.as_deref().unwrap_or("-"),
-                    labels.join(", ")
-                )
-            }
-        };
-        let detail = match &job.body {
-            JobBody::Steps(steps) => format!("{} steps", steps.len()),
-            JobBody::Reusable { uses, .. } => format!("calls {uses}"),
-        };
-        let needs = if job.needs.is_empty() {
-            String::new()
-        } else {
-            format!(", needs {}", job.needs.join(", "))
-        };
-        println!("  {} ({target}): {detail}{needs}", job.id);
+fn plan(file: &Path, event: &str, git_ref: &str) -> Result<(), String> {
+    let workflow = load(file)?;
+    if workflow.on.get(event).is_none() {
+        let events: Vec<&str> = workflow.on.events.keys().map(String::as_str).collect();
+        println!(
+            "note: `{event}` is not one of this workflow's triggers ({})",
+            events.join(", ")
+        );
     }
+    let ref_name = git_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| git_ref.strip_prefix("refs/tags/"))
+        .unwrap_or(git_ref);
+    let mut contexts = Contexts::new();
+    contexts.insert(
+        "github",
+        ExprValue::from(serde_json::json!({
+            "event_name": event,
+            "ref": git_ref,
+            "ref_name": ref_name,
+            "event": {},
+        })),
+    );
+    let plan = plan_workflow(&workflow, &contexts)
+        .map_err(|error| format!("{}: {error}", file.display()))?;
+    println!(
+        "{}",
+        workflow.name.as_deref().unwrap_or("(unnamed workflow)")
+    );
+    for (index, stage) in plan.stages.iter().enumerate() {
+        println!("stage {}", index + 1);
+        for entry in stage {
+            match entry {
+                PlanEntry::Job(job) => println!("  {}  [{}]", job.name, job.runs_on.join(", ")),
+                PlanEntry::Deferred { job_id, reason } => {
+                    println!("  {job_id}  (expanded later: {reason})");
+                }
+                PlanEntry::Reusable { job_id, uses } => println!("  {job_id}  (calls {uses})"),
+            }
+        }
+    }
+    let total = plan
+        .jobs()
+        .filter(|entry| matches!(entry, PlanEntry::Job(_)))
+        .count();
+    println!("{total} jobs");
+    Ok(())
 }
