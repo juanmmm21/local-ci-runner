@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use indexmap::IndexMap;
 use lcr_exec::{
-    ContainerSpec, Engine, JobEnvironment, OutputStream, RunInfo, StepsState, prepare_job_files,
-    run_step,
+    AnnotationLevel, ContainerSpec, Engine, JobEnvironment, LogEntry, Masker, OutputStream,
+    RunInfo, StepConclusion, StepRecord, StepRun, StepsState, prepare_job_files, run_step,
 };
 use lcr_workflow::expr::JobStatus;
 use lcr_workflow::parse_workflow;
@@ -41,6 +41,17 @@ jobs:
       - run: cat "$GITHUB_EVENT_PATH"
         shell: sh
 "#;
+
+/// Las líneas de salida normal del log, sin grupos ni anotaciones.
+fn output_lines(run: &StepRun) -> Vec<(OutputStream, String)> {
+    run.log
+        .iter()
+        .filter_map(|entry| match entry {
+            LogEntry::Output(line) => Some((line.stream, line.text.clone())),
+            _ => None,
+        })
+        .collect()
+}
 
 fn run_info() -> RunInfo {
     RunInfo {
@@ -86,7 +97,7 @@ async fn run_steps_execute_with_shell_env_and_working_directory() {
             .prepare_step(index, &StepsState::default(), JobStatus::Success)
             .expect("prepared");
         let mut streamed = 0;
-        let run = run_step(&container, &step, |_| streamed += 1)
+        let run = run_step(&container, &step, &mut Masker::default(), |_| streamed += 1)
             .await
             .expect("step ran");
         assert_eq!(streamed, run.log.len());
@@ -94,13 +105,7 @@ async fn run_steps_execute_with_shell_env_and_working_directory() {
     }
     container.remove().await.expect("remove");
 
-    let texts = |index: usize| -> Vec<(OutputStream, String)> {
-        results[index]
-            .log
-            .iter()
-            .map(|line| (line.stream, line.text.clone()))
-            .collect()
-    };
+    let texts = |index: usize| output_lines(&results[index]);
     // stdout y stderr son tuberías distintas: el orden solo se garantiza dentro de cada una.
     let stream = |index: usize, wanted: OutputStream| -> Vec<String> {
         texts(index)
@@ -129,7 +134,10 @@ async fn run_steps_execute_with_shell_env_and_working_directory() {
     assert_eq!(results[2].exit_code, 1);
     assert!(texts(2).is_empty());
     assert_eq!(results[3].exit_code, 1);
-    assert!(texts(3)[0].1.contains("/github/workspace/missing"));
+    let missing: Vec<_> = results[3].annotations().collect();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].level, AnnotationLevel::Error);
+    assert!(missing[0].message.contains("/github/workspace/missing"));
     assert_eq!(results[4].exit_code, 0);
     assert!(
         texts(4)
@@ -186,17 +194,157 @@ jobs:
         let step = job
             .prepare_step(index, &StepsState::default(), JobStatus::Success)
             .expect("prepared");
-        results.push(run_step(&container, &step, |_| {}).await.expect("step ran"));
+        results.push(
+            run_step(&container, &step, &mut Masker::default(), |_| {})
+                .await
+                .expect("step ran"),
+        );
     }
     container.remove().await.expect("remove");
     let _ = std::fs::remove_dir_all(&host_dir);
 
     // Sin `shell` corre bash de verdad (la imagen lo trae), sin `pipefail`.
     assert_eq!(results[0].exit_code, 0);
-    assert_eq!(results[0].log[0].text, "5");
+    assert_eq!(output_lines(&results[0])[0].1, "5");
     // `shell: bash` añade `pipefail`; el de por defecto no.
     assert_ne!(results[1].exit_code, 0);
     assert_eq!(results[2].exit_code, 0);
     assert_eq!(results[3].exit_code, 0);
-    assert_eq!(results[3].log[0].text, "5");
+    assert_eq!(output_lines(&results[3])[0].1, "5");
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn file_and_workflow_commands_flow_between_steps() {
+    let yaml = r##"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: setter
+        run: |
+          echo "FROM_ENV=first" >> "$GITHUB_ENV"
+          { echo 'MULTI<<EOF'; echo 'a'; echo 'b'; echo 'EOF'; } >> "$GITHUB_ENV"
+          echo "version=1.2.3" >> "$GITHUB_OUTPUT"
+          mkdir -p /opt/mytool/bin
+          printf '#!/bin/sh\necho tool-ok\n' > /opt/mytool/bin/mytool
+          chmod +x /opt/mytool/bin/mytool
+          echo /opt/mytool/bin >> "$GITHUB_PATH"
+          echo "# Summary with s3cr3t" >> "$GITHUB_STEP_SUMMARY"
+          echo "::add-mask::s3cr3t"
+          echo "the secret is s3cr3t"
+          echo "::group::Details"
+          echo "::warning file=src/main.rs,line=3::careful"
+          echo "::endgroup::"
+      - run: |
+          echo "$FROM_ENV|$MULTI"
+          mytool
+          echo "s3cr3t again" >&2
+          echo "${{ steps.setter.outputs.version }}"
+      - run: echo "not a valid line" >> "$GITHUB_ENV"
+"##;
+    let engine = Engine::connect().await.expect("docker");
+    engine.ensure_image(TEST_IMAGE).await.expect("image");
+    let host_dir: PathBuf =
+        std::env::temp_dir().join(format!("lcr-test-commands-{}", std::process::id()));
+    std::fs::create_dir_all(&host_dir).expect("workspace");
+    let workflow = parse_workflow(yaml).expect("workflow");
+    let mut job =
+        JobEnvironment::new(&workflow, "build", None, &run_info(), &IndexMap::new()).expect("job");
+    let container = engine
+        .start(&ContainerSpec::new(
+            TEST_IMAGE,
+            "commands",
+            host_dir.clone(),
+        ))
+        .await
+        .expect("container");
+    job.set_image_path(container.default_path().await.expect("path"));
+
+    let mut masker = Masker::default();
+    let mut steps = StepsState::default();
+    let mut results = Vec::new();
+    for index in 0..job.steps().len() {
+        let step = job
+            .prepare_step(index, &steps, JobStatus::Success)
+            .expect("prepared");
+        let run = run_step(&container, &step, &mut masker, |_| {})
+            .await
+            .expect("step ran");
+        job.apply_file_commands(&run.commands);
+        if let Some(id) = &job.steps()[index].id {
+            let conclusion = if run.succeeded() {
+                StepConclusion::Success
+            } else {
+                StepConclusion::Failure
+            };
+            steps.record(
+                id.clone(),
+                StepRecord {
+                    outcome: conclusion,
+                    conclusion,
+                    outputs: run.commands.outputs.clone(),
+                },
+            );
+        }
+        results.push(run);
+    }
+    container.remove().await.expect("remove");
+    let _ = std::fs::remove_dir_all(&host_dir);
+
+    let first = &results[0];
+    assert!(first.succeeded(), "{first:?}");
+    assert_eq!(first.commands.outputs["version"], "1.2.3");
+    assert_eq!(
+        first.commands.summary.as_deref(),
+        Some("# Summary with ***\n")
+    );
+    assert_eq!(
+        first.log,
+        [
+            LogEntry::Output(lcr_exec::OutputLine {
+                stream: OutputStream::Stdout,
+                text: "the secret is ***".to_owned(),
+            }),
+            LogEntry::GroupStart("Details".to_owned()),
+            LogEntry::Annotation(lcr_exec::Annotation {
+                level: AnnotationLevel::Warning,
+                message: "careful".to_owned(),
+                title: None,
+                file: Some("src/main.rs".to_owned()),
+                line: Some(3),
+                end_line: None,
+                column: None,
+                end_column: None,
+            }),
+            LogEntry::GroupEnd,
+        ]
+    );
+
+    let second = &results[1];
+    assert!(second.succeeded(), "{second:?}");
+    let stdout: Vec<String> = output_lines(second)
+        .into_iter()
+        .filter(|(stream, _)| *stream == OutputStream::Stdout)
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(stdout, ["first|a", "b", "tool-ok", "1.2.3"]);
+    assert_eq!(
+        output_lines(second)
+            .into_iter()
+            .filter(|(stream, _)| *stream == OutputStream::Stderr)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>(),
+        ["*** again"]
+    );
+
+    // El proceso acaba bien, pero el `GITHUB_ENV` mal escrito hace fallar el paso.
+    let third = &results[2];
+    assert_eq!(third.exit_code, 0);
+    assert!(third.command_failed);
+    assert!(!third.succeeded());
+    assert!(third.annotations().any(|annotation| {
+        annotation.level == AnnotationLevel::Error && annotation.message.contains("GITHUB_ENV")
+    }));
 }
