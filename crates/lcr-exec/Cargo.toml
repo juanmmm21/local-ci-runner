@@ -9,7 +9,13 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bollard.workspace = true
+futures-util.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
