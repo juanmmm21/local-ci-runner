@@ -16,6 +16,7 @@ use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 
 use crate::container::WORKSPACE_DIR;
+use crate::file_commands::{FileCommand, FileCommands, PrependPath};
 use crate::shell::ShellCommand;
 
 /// `RUNNER_TEMP` dentro del contenedor: scripts de los pasos y ficheros de comandos. Vive en la
@@ -25,6 +26,8 @@ pub const RUNNER_TEMP_DIR: &str = "/github/runner_temp";
 pub const EVENT_PATH: &str = "/github/workflow/event.json";
 /// Caché de herramientas de las acciones `setup-*`; la imagen de `act` la trae creada.
 pub const TOOL_CACHE_DIR: &str = "/opt/hostedtoolcache";
+/// `PATH` si la imagen no trae uno: el de serie de las imágenes de Debian y Ubuntu.
+pub const FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StepError {
@@ -213,6 +216,13 @@ pub struct JobEnvironment {
     contexts: Contexts,
     /// Entorno de workflow y job ya evaluado, en orden.
     env: Env,
+    /// Lo que han ido dejando los pasos en `GITHUB_ENV`: pisa a workflow y job, y el `env` de
+    /// cada paso lo pisa a él.
+    file_env: Env,
+    /// Rutas de `GITHUB_PATH` acumuladas.
+    prepend_path: PrependPath,
+    /// `PATH` de la imagen del contenedor, base para anteponer `GITHUB_PATH`.
+    image_path: Option<String>,
     defaults: Defaults,
 }
 
@@ -300,8 +310,28 @@ impl JobEnvironment {
             run: run.clone(),
             contexts,
             env,
+            file_env: Env::new(),
+            prepend_path: PrependPath::default(),
+            image_path: None,
             defaults,
         })
+    }
+
+    /// El `PATH` de la imagen (de [`crate::JobContainer::default_path`]); sin él se usa
+    /// [`FALLBACK_PATH`].
+    pub fn set_image_path(&mut self, path: Option<String>) {
+        self.image_path = path;
+    }
+
+    /// Aplica a los pasos siguientes lo que un paso dejó en `GITHUB_ENV` y `GITHUB_PATH`. Las
+    /// salidas y el resumen no tocan el entorno: los recoge quien lleva el job.
+    pub fn apply_file_commands(&mut self, commands: &FileCommands) {
+        for (key, value) in &commands.env {
+            self.file_env.insert(key.clone(), value.clone());
+        }
+        for path in &commands.path {
+            self.prepend_path.add(path);
+        }
     }
 
     pub fn job(&self) -> &Job {
@@ -345,8 +375,11 @@ impl JobEnvironment {
         contexts.insert("steps", steps.to_value());
         contexts.insert("job", job_context(status));
 
-        // El paso ve en `env` lo de workflow y job mientras evalúa su propio `env`.
+        // El paso ve en `env` lo de workflow, job y `GITHUB_ENV` mientras evalúa su propio `env`.
         let mut env = self.env.clone();
+        for (key, value) in &self.file_env {
+            env.insert(key.clone(), value.clone());
+        }
         render_env_layer(&step.env, &mut env, &contexts, |key| {
             path(&format!("env.{key}"))
         })?;
@@ -395,7 +428,7 @@ impl JobEnvironment {
         Ok(PreparedStep {
             index,
             name,
-            env: self.process_env(&env, &action_id),
+            env: self.process_env(&env, &action_id, index),
             action_id,
             script,
             script_path,
@@ -425,11 +458,23 @@ impl JobEnvironment {
 
     /// Entorno del proceso. `CI` se puede pisar; las `GITHUB_*` y `RUNNER_*` por defecto no, como
     /// en GitHub, así que van después del entorno del usuario.
-    fn process_env(&self, user_env: &Env, action_id: &str) -> Env {
+    fn process_env(&self, user_env: &Env, action_id: &str, index: usize) -> Env {
         let mut env = Env::new();
         env.insert("CI".to_owned(), "true".to_owned());
         for (key, value) in user_env {
             env.insert(key.clone(), value.clone());
+        }
+        // `GITHUB_PATH` se antepone también a un `PATH` puesto a mano en el `env`, como en GitHub.
+        if !self.prepend_path.is_empty() {
+            let base = user_env
+                .get("PATH")
+                .cloned()
+                .or_else(|| self.image_path.clone())
+                .unwrap_or_else(|| FALLBACK_PATH.to_owned());
+            env.insert("PATH".to_owned(), self.prepend_path.apply(&base));
+        }
+        for command in FileCommand::ALL {
+            env.insert(command.env_var().to_owned(), command.path(index));
         }
         let run = &self.run;
         let defaults = [
@@ -735,6 +780,75 @@ jobs:
         assert_eq!(step.env["GITHUB_WORKSPACE"], WORKSPACE_DIR);
         assert_eq!(step.env["RUNNER_TEMP"], RUNNER_TEMP_DIR);
         assert_eq!(step.env["GITHUB_API_URL"], "https://api.github.com");
+    }
+
+    #[test]
+    fn github_env_and_path_reach_the_following_steps() {
+        let yaml = r#"
+on: push
+env:
+  LEVEL: workflow
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      JOB_ONLY: job
+    steps:
+      - run: echo one
+      - run: echo ${{ env.FROM_FILE }}
+        env:
+          LEVEL: step
+      - run: echo three
+        env:
+          PATH: /custom/bin
+"#;
+        let mut env = job_env(yaml, "build");
+        let first = prepare(&env, 0);
+        assert_eq!(
+            first.env["GITHUB_ENV"],
+            "/github/runner_temp/_runner_file_commands/0/env"
+        );
+        assert_eq!(
+            first.env["GITHUB_STEP_SUMMARY"],
+            "/github/runner_temp/_runner_file_commands/0/step_summary"
+        );
+        assert!(!first.env.contains_key("PATH"));
+
+        env.set_image_path(Some("/usr/bin:/bin".to_owned()));
+        env.apply_file_commands(&FileCommands {
+            env: vec![
+                ("FROM_FILE".to_owned(), "multi\nline".to_owned()),
+                ("LEVEL".to_owned(), "file".to_owned()),
+                ("GITHUB_SHA".to_owned(), "forged".to_owned()),
+            ],
+            path: vec!["/opt/a/bin".to_owned()],
+            ..FileCommands::default()
+        });
+        env.apply_file_commands(&FileCommands {
+            path: vec!["/opt/b/bin".to_owned()],
+            ..FileCommands::default()
+        });
+
+        let second = prepare(&env, 1);
+        assert_eq!(second.script, "echo multi\nline");
+        // `GITHUB_ENV` pisa al workflow; el `env` del paso pisa a `GITHUB_ENV`.
+        assert_eq!(second.env["LEVEL"], "step");
+        assert_eq!(second.env["JOB_ONLY"], "job");
+        assert_eq!(second.env["GITHUB_SHA"], "abc123");
+        assert_eq!(second.env["PATH"], "/opt/b/bin:/opt/a/bin:/usr/bin:/bin");
+        assert_eq!(
+            second.env["GITHUB_OUTPUT"],
+            "/github/runner_temp/_runner_file_commands/1/output"
+        );
+        let third = prepare(&env, 2);
+        assert_eq!(third.env["LEVEL"], "file");
+        assert_eq!(third.env["PATH"], "/opt/b/bin:/opt/a/bin:/custom/bin");
+
+        env.set_image_path(None);
+        assert_eq!(
+            prepare(&env, 0).env["PATH"],
+            format!("/opt/b/bin:/opt/a/bin:{FALLBACK_PATH}")
+        );
     }
 
     #[test]
