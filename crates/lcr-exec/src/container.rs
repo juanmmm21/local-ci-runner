@@ -16,8 +16,9 @@ use bollard::errors::Error as DockerError;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    RemoveContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder,
+    InspectContainerOptions, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
+    UploadToContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 use thiserror::Error;
@@ -46,6 +47,8 @@ pub enum ExecError {
     Pull { image: String, message: String },
     #[error("cannot write `{path}` into the container: {reason}")]
     WriteFile { path: String, reason: String },
+    #[error("cannot read `{path}` from the container: {reason}")]
+    ReadFile { path: String, reason: String },
     #[error("docker did not report the exit code of `{0}`")]
     MissingExitCode(String),
     #[error("docker could not {action}: {source}")]
@@ -437,12 +440,77 @@ impl JobContainer {
         contents: &[u8],
         mode: u32,
     ) -> Result<(), ExecError> {
-        let archive = single_file_tar(path, contents, mode)?;
+        self.write_files(&[FileToWrite {
+            path,
+            contents,
+            mode,
+        }])
+        .await
+    }
+
+    /// Escribe varios ficheros en una sola subida (un tar con todos).
+    pub async fn write_files(&self, files: &[FileToWrite<'_>]) -> Result<(), ExecError> {
+        let Some(first) = files.first() else {
+            return Ok(());
+        };
+        let archive = files_tar(files)?;
         let options = UploadToContainerOptionsBuilder::default().path("/").build();
         self.docker
             .upload_to_container(&self.id, Some(options), body_full(archive.into()))
             .await
-            .map_err(|error| ExecError::docker(format!("write `{path}`"), error))
+            .map_err(|error| ExecError::docker(format!("write `{}`", first.path), error))
+    }
+
+    /// Lee los ficheros normales que hay directamente en la carpeta `dir` (nombre → contenido).
+    /// Si en total pasan de `max_bytes`, es un error: un paso no puede llenar la memoria del
+    /// runner escribiendo un fichero enorme.
+    pub async fn read_dir_files(
+        &self,
+        dir: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, ExecError> {
+        let read_error = |reason: String| ExecError::ReadFile {
+            path: dir.to_owned(),
+            reason,
+        };
+        let options = DownloadFromContainerOptionsBuilder::default()
+            .path(dir)
+            .build();
+        let mut stream = self.docker.download_from_container(&self.id, Some(options));
+        let mut archive = Vec::new();
+        // El tar lleva cabeceras de 512 bytes por fichero: se deja margen sobre el contenido.
+        let archive_limit = max_bytes.saturating_add(64 * 1024);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| ExecError::docker(format!("read `{dir}`"), error))?;
+            archive.extend_from_slice(&chunk);
+            if archive.len() > archive_limit {
+                return Err(read_error(format!("more than {max_bytes} bytes")));
+            }
+        }
+        let files = files_in_tar(&archive).map_err(read_error)?;
+        let total: usize = files.iter().map(|(_, contents)| contents.len()).sum();
+        if total > max_bytes {
+            return Err(read_error(format!("more than {max_bytes} bytes")));
+        }
+        Ok(files)
+    }
+
+    /// `PATH` con el que arranca el contenedor (el de la imagen), para anteponerle las rutas de
+    /// `GITHUB_PATH`. `None` si la imagen no lo define.
+    pub async fn default_path(&self) -> Result<Option<String>, ExecError> {
+        let inspected = self
+            .docker
+            .inspect_container(&self.id, None::<InspectContainerOptions>)
+            .await
+            .map_err(|error| {
+                ExecError::docker(format!("inspect container `{}`", self.name), error)
+            })?;
+        Ok(inspected
+            .config
+            .and_then(|config| config.env)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|entry| entry.strip_prefix("PATH=").map(str::to_owned)))
     }
 
     /// Ejecuta una orden dentro del contenedor y devuelve su código de salida. La salida llega
@@ -529,6 +597,14 @@ impl JobContainer {
     }
 }
 
+/// Un fichero para [`JobContainer::write_files`], con ruta absoluta dentro del contenedor.
+#[derive(Debug, Clone, Copy)]
+pub struct FileToWrite<'a> {
+    pub path: &'a str,
+    pub contents: &'a [u8],
+    pub mode: u32,
+}
+
 /// Una orden para [`JobContainer::exec`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExecRequest<'a> {
@@ -595,31 +671,62 @@ fn decode_line(bytes: &[u8]) -> String {
     text.strip_suffix('\r').unwrap_or(&text).to_owned()
 }
 
-/// Un tar con un solo fichero en la ruta absoluta `path`, para subirlo a `/`.
-fn single_file_tar(path: &str, contents: &[u8], mode: u32) -> Result<Vec<u8>, ExecError> {
-    let write_error = |reason: String| ExecError::WriteFile {
-        path: path.to_owned(),
-        reason,
-    };
-    let relative = path.trim_start_matches('/');
-    if relative.is_empty() || !path.starts_with('/') {
-        return Err(write_error("the path must be absolute".to_owned()));
-    }
-    let mut header = tar::Header::new_gnu();
-    header.set_size(contents.len() as u64);
-    header.set_mode(mode);
+/// Un tar con los ficheros en sus rutas absolutas, para subirlo a `/`.
+fn files_tar(files: &[FileToWrite<'_>]) -> Result<Vec<u8>, ExecError> {
     let mtime = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
-    header.set_mtime(mtime);
     let mut builder = tar::Builder::new(Vec::new());
-    builder
-        .append_data(&mut header, relative, contents)
-        .map_err(|error| write_error(error.to_string()))?;
-    builder
-        .into_inner()
-        .map_err(|error| write_error(error.to_string()))
+    for file in files {
+        let write_error = |reason: String| ExecError::WriteFile {
+            path: file.path.to_owned(),
+            reason,
+        };
+        let relative = file.path.trim_start_matches('/');
+        if relative.is_empty() || !file.path.starts_with('/') {
+            return Err(write_error("the path must be absolute".to_owned()));
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_size(file.contents.len() as u64);
+        header.set_mode(file.mode);
+        header.set_mtime(mtime);
+        builder
+            .append_data(&mut header, relative, file.contents)
+            .map_err(|error| write_error(error.to_string()))?;
+    }
+    builder.into_inner().map_err(|error| ExecError::WriteFile {
+        path: files
+            .first()
+            .map(|file| file.path.to_owned())
+            .unwrap_or_default(),
+        reason: error.to_string(),
+    })
+}
+
+/// Ficheros normales del primer nivel de un tar de Docker (que mete la carpeta pedida como
+/// raíz: `carpeta/fichero`). Lo demás (subcarpetas, enlaces) se ignora.
+fn files_in_tar(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut reader = tar::Archive::new(archive);
+    let mut files = Vec::new();
+    for entry in reader.entries().map_err(|error| error.to_string())? {
+        let mut entry = entry.map_err(|error| error.to_string())?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path().map_err(|error| error.to_string())?;
+        let mut components = path.components();
+        let (Some(_root), Some(name), None) =
+            (components.next(), components.next(), components.next())
+        else {
+            continue;
+        };
+        let name = name.as_os_str().to_string_lossy().into_owned();
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut contents).map_err(|error| error.to_string())?;
+        files.push((name, contents));
+    }
+    Ok(files)
 }
 
 impl Drop for JobContainer {
@@ -763,10 +870,21 @@ mod tests {
 
     #[test]
     fn files_are_packed_with_their_absolute_path() {
-        let archive =
-            single_file_tar("/github/runner_temp/step-0.sh", b"echo hi", 0o644).expect("archive");
+        let archive = files_tar(&[
+            FileToWrite {
+                path: "/github/runner_temp/step-0.sh",
+                contents: b"echo hi",
+                mode: 0o755,
+            },
+            FileToWrite {
+                path: "/github/runner_temp/_runner_file_commands/0/env",
+                contents: b"",
+                mode: 0o666,
+            },
+        ])
+        .expect("archive");
         let mut reader = tar::Archive::new(archive.as_slice());
-        let entries: Vec<(String, u64)> = reader
+        let entries: Vec<(String, u64, u32)> = reader
             .entries()
             .expect("entries")
             .map(|entry| {
@@ -774,11 +892,53 @@ mod tests {
                 (
                     entry.path().expect("path").display().to_string(),
                     entry.header().size().expect("size"),
+                    entry.header().mode().expect("mode"),
                 )
             })
             .collect();
-        assert_eq!(entries, [("github/runner_temp/step-0.sh".to_owned(), 7)]);
-        assert!(single_file_tar("relative", b"", 0o644).is_err());
+        assert_eq!(
+            entries,
+            [
+                ("github/runner_temp/step-0.sh".to_owned(), 7, 0o755),
+                (
+                    "github/runner_temp/_runner_file_commands/0/env".to_owned(),
+                    0,
+                    0o666
+                ),
+            ]
+        );
+        let relative = FileToWrite {
+            path: "relative",
+            contents: b"",
+            mode: 0o644,
+        };
+        assert!(files_tar(&[relative]).is_err());
+    }
+
+    #[test]
+    fn only_top_level_files_are_read_from_a_docker_archive() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, contents: &[u8], kind: tar::EntryType| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, path, contents)
+                .expect("append");
+        };
+        add("3/", b"", tar::EntryType::Directory);
+        add("3/env", b"A=1\n", tar::EntryType::Regular);
+        add("3/nested/deep", b"x", tar::EntryType::Regular);
+        add("3/output", b"", tar::EntryType::Regular);
+        let archive = builder.into_inner().expect("archive");
+        assert_eq!(
+            files_in_tar(&archive).expect("files"),
+            [
+                ("env".to_owned(), b"A=1\n".to_vec()),
+                ("output".to_owned(), Vec::new()),
+            ]
+        );
     }
 
     #[test]

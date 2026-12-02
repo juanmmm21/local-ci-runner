@@ -13,8 +13,8 @@ pub mod step;
 pub mod workflow_commands;
 
 pub use container::{
-    ContainerSpec, Engine, ExecError, ExecRequest, ImageStatus, JobContainer, OutputLine,
-    OutputStream, ResourceLimits, WORKSPACE_DIR,
+    ContainerSpec, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus, JobContainer,
+    OutputLine, OutputStream, ResourceLimits, WORKSPACE_DIR,
 };
 pub use context::{
     JobEnvironment, MatrixPosition, PreparedStep, RunInfo, StepConclusion, StepError, StepRecord,
