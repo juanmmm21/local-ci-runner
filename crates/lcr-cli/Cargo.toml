@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 lcr-workflow.workspace = true
+lcr-exec.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 

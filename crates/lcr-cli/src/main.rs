@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use lcr_exec::ImageMap;
 use lcr_workflow::expr::{Contexts, ExprValue};
 use lcr_workflow::graph::job_stages;
 use lcr_workflow::plan::{PlanEntry, plan_workflow};
@@ -33,6 +34,10 @@ enum Command {
         /// Git ref of the run.
         #[arg(long = "ref", default_value = "refs/heads/main")]
         git_ref: String,
+        /// Run jobs with LABEL on IMAGE instead of the default (repeatable), e.g.
+        /// `--image ubuntu-latest=catthehacker/ubuntu:full-24.04`.
+        #[arg(long = "image", value_name = "LABEL=IMAGE")]
+        images: Vec<String>,
     },
 }
 
@@ -44,7 +49,8 @@ fn main() -> ExitCode {
             file,
             event,
             git_ref,
-        } => plan(&file, &event, &git_ref),
+            images,
+        } => plan(&file, &event, &git_ref, &images),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -101,7 +107,13 @@ fn check(files: &[PathBuf]) -> Result<(), String> {
     }
 }
 
-fn plan(file: &Path, event: &str, git_ref: &str) -> Result<(), String> {
+fn plan(file: &Path, event: &str, git_ref: &str, images: &[String]) -> Result<(), String> {
+    let mut image_map = ImageMap::github_hosted();
+    for spec in images {
+        image_map
+            .apply_override(spec)
+            .map_err(|error| format!("--image: {error}"))?;
+    }
     let workflow = load(file)?;
     if workflow.on.get(event).is_none() {
         let events: Vec<&str> = workflow.on.events.keys().map(String::as_str).collect();
@@ -130,11 +142,21 @@ fn plan(file: &Path, event: &str, git_ref: &str) -> Result<(), String> {
         "{}",
         workflow.name.as_deref().unwrap_or("(unnamed workflow)")
     );
+    let mut unsupported = 0usize;
     for (index, stage) in plan.stages.iter().enumerate() {
         println!("stage {}", index + 1);
         for entry in stage {
             match entry {
-                PlanEntry::Job(job) => println!("  {}  [{}]", job.name, job.runs_on.join(", ")),
+                PlanEntry::Job(job) => {
+                    let labels = job.runs_on.join(", ");
+                    match image_map.resolve(&job.runs_on) {
+                        Ok(image) => println!("  {}  [{labels}] on {image}", job.name),
+                        Err(reason) => {
+                            unsupported += 1;
+                            println!("  {}  [{labels}] unsupported: {reason}", job.name);
+                        }
+                    }
+                }
                 PlanEntry::Deferred { job_id, reason } => {
                     println!("  {job_id}  (expanded later: {reason})");
                 }
@@ -146,7 +168,11 @@ fn plan(file: &Path, event: &str, git_ref: &str) -> Result<(), String> {
         .jobs()
         .filter(|entry| matches!(entry, PlanEntry::Job(_)))
         .count();
-    println!("{}", plural(total, "job"));
+    if unsupported == 0 {
+        println!("{}", plural(total, "job"));
+    } else {
+        println!("{} ({unsupported} unsupported)", plural(total, "job"));
+    }
     Ok(())
 }
 

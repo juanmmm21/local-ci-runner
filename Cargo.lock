@@ -145,6 +145,7 @@ name = "lcr-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "lcr-exec",
  "lcr-workflow",
  "serde_json",
 ]
