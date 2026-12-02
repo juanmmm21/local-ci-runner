@@ -22,6 +22,7 @@ clap = { version = "4", features = ["derive"] }
 bollard = "0.22"
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["rt", "macros"] }
+tar = { version = "0.4", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
