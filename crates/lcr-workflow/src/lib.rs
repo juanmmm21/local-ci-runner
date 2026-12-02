@@ -4,6 +4,7 @@
 //! expresiones, expande matrices y ordena los jobs.
 
 mod error;
+pub mod expr;
 pub mod model;
 mod parse;
 
