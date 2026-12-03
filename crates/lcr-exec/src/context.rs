@@ -4,11 +4,13 @@
 //! Todo aquí es puro (no toca Docker): de un workflow, un job y los datos de la ejecución sale,
 //! para cada paso, la orden exacta que hay que lanzar en el contenedor.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use lcr_workflow::expr::{
-    Contexts, EvalEnv, ExprError, ExprValue, JobStatus, evaluate_condition, evaluate_value, render,
+    Contexts, EvalEnv, ExprError, ExprValue, HashFilesFn, JobStatus, evaluate_condition,
+    evaluate_value, render,
 };
 use lcr_workflow::matrix::Combination;
 use lcr_workflow::{
@@ -393,6 +395,8 @@ pub struct JobEnvironment {
     scope_env: Env,
     /// Servicio de resultados del job, si lo hay.
     runtime: Option<ActionsRuntime>,
+    /// Carpeta del workspace en el PC, para `hashFiles`.
+    workspace: Option<PathBuf>,
 }
 
 impl JobEnvironment {
@@ -455,10 +459,10 @@ impl JobEnvironment {
         contexts.insert("needs", ExprValue::Object(IndexMap::new()));
 
         let mut env = Env::new();
-        render_env_layer(&workflow.env, &mut env, &contexts, |key| {
+        render_env_layer(&workflow.env, &mut env, &contexts, None, |key| {
             format!("env.{key}")
         })?;
-        render_env_layer(&job.env, &mut env, &contexts, |key| {
+        render_env_layer(&job.env, &mut env, &contexts, None, |key| {
             format!("jobs.{job_id}.env.{key}")
         })?;
 
@@ -494,6 +498,7 @@ impl JobEnvironment {
             composite: None,
             scope_env: Env::new(),
             runtime: None,
+            workspace: None,
         })
     }
 
@@ -583,8 +588,10 @@ impl JobEnvironment {
         let StepAction::Uses { reference, with } = &step.action else {
             return Err(no_step());
         };
+        let hash = |patterns: &[String]| self.hash_files(patterns);
         let eval = EvalEnv {
             status,
+            hash_files: Some(&hash),
             ..EvalEnv::new(&contexts)
         };
         let name = match &step.name {
@@ -653,6 +660,7 @@ impl JobEnvironment {
             }),
             scope_env,
             runtime: self.runtime.clone(),
+            workspace: self.workspace.clone(),
         };
         Ok(CompositeStep {
             name,
@@ -688,8 +696,10 @@ impl JobEnvironment {
         contexts.insert("steps", steps.to_value());
         contexts.insert("job", job_context(status));
         contexts.insert("env", env_value(&self.visible_env()));
+        let hash = |patterns: &[String]| self.hash_files(patterns);
         let eval = EvalEnv {
             status,
+            hash_files: Some(&hash),
             ..EvalEnv::new(&contexts)
         };
         let mut outputs = IndexMap::new();
@@ -722,6 +732,19 @@ impl JobEnvironment {
 
     pub fn actions_runtime(&self) -> Option<&ActionsRuntime> {
         self.runtime.as_ref()
+    }
+
+    /// Carpeta del PC montada como workspace: sin ella, `hashFiles` falla con el motivo.
+    pub fn set_workspace(&mut self, dir: Option<PathBuf>) {
+        self.workspace = dir;
+    }
+
+    /// `hashFiles(...)` de los pasos.
+    fn hash_files(&self, patterns: &[String]) -> Result<String, String> {
+        match &self.workspace {
+            Some(dir) => crate::hash_files::hash_files(dir, patterns),
+            None => Err("the job workspace is not known".to_owned()),
+        }
     }
 
     /// Si algún paso usa una acción de JavaScript ya cargada (las locales se cargan más tarde,
@@ -945,8 +968,10 @@ impl JobEnvironment {
         }
 
         let (_, action_id, contexts, env) = self.step_scope(index, steps, status)?;
+        let hash = |patterns: &[String]| self.hash_files(patterns);
         let eval = EvalEnv {
             status,
+            hash_files: Some(&hash),
             ..EvalEnv::new(&contexts)
         };
         let expr_error = |field: &str| {
@@ -1212,8 +1237,10 @@ impl JobEnvironment {
             _ => "post-if",
         };
         let (_, contexts) = self.step_eval_contexts(index, steps, status)?;
+        let hash = |patterns: &[String]| self.hash_files(patterns);
         let eval = EvalEnv {
             status,
+            hash_files: Some(&hash),
             ..EvalEnv::new(&contexts)
         };
         evaluate_condition(Some(condition.unwrap_or("always()")), &eval).map_err(|source| {
@@ -1269,8 +1296,10 @@ impl JobEnvironment {
         contexts.insert("steps", steps.to_value());
         contexts.insert("job", job_context(status));
         contexts.insert("env", env_value(&self.visible_env()));
+        let hash = |patterns: &[String]| self.hash_files(patterns);
         let eval = EvalEnv {
             status,
+            hash_files: Some(&hash),
             ..EvalEnv::new(&contexts)
         };
         let mut outputs = IndexMap::new();
@@ -1298,8 +1327,10 @@ impl JobEnvironment {
         status: JobStatus,
     ) -> Result<bool, StepError> {
         let (step, contexts) = self.step_eval_contexts(index, steps, status)?;
+        let hash = |patterns: &[String]| self.hash_files(patterns);
         let eval = EvalEnv {
             status,
+            hash_files: Some(&hash),
             ..EvalEnv::new(&contexts)
         };
         evaluate_condition(step.if_condition.as_deref(), &eval).map_err(|source| StepError::Expr {
@@ -1370,7 +1401,8 @@ impl JobEnvironment {
         contexts.insert("steps", steps.to_value());
         contexts.insert("job", job_context(status));
         let mut env = self.visible_env();
-        render_env_layer(&step.env, &mut env, &contexts, |key| {
+        let hash = |patterns: &[String]| self.hash_files(patterns);
+        render_env_layer(&step.env, &mut env, &contexts, Some(&hash), |key| {
             self.step_path(index, &format!("env.{key}"))
         })?;
         contexts.insert("env", env_value(&env));
@@ -1742,6 +1774,7 @@ fn render_env_layer(
     layer: &Env,
     env: &mut Env,
     contexts: &Contexts,
+    hash_files: Option<HashFilesFn<'_>>,
     path: impl Fn(&str) -> String,
 ) -> Result<(), StepError> {
     if layer.is_empty() {
@@ -1749,7 +1782,10 @@ fn render_env_layer(
     }
     let mut layer_contexts = contexts.clone();
     layer_contexts.insert("env", env_value(env));
-    let eval = EvalEnv::new(&layer_contexts);
+    let eval = EvalEnv {
+        hash_files,
+        ..EvalEnv::new(&layer_contexts)
+    };
     let mut rendered = Vec::with_capacity(layer.len());
     for (key, value) in layer {
         let value = render(value, &eval).map_err(|source| StepError::Expr {

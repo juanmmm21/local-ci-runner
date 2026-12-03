@@ -10,6 +10,7 @@ pub mod container;
 pub mod context;
 pub mod docker_action;
 pub mod file_commands;
+mod hash_files;
 pub mod image;
 pub mod job;
 pub mod shell;
@@ -25,8 +26,8 @@ pub use container::{
     JobContainer, OutputLine, OutputStream, ReadOnlyMount, ResourceLimits, WORKSPACE_DIR,
 };
 pub use context::{
-    ActionsRuntime, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep, RunInfo,
-    StepConclusion, StepError, StepPhase, StepRecord, StepScript, StepsState,
+    ActionsRuntime, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep,
+    RunInfo, StepConclusion, StepError, StepPhase, StepRecord, StepScript, StepsState,
 };
 pub use docker_action::{ACTION_HOME_DIR, DockerRun, DockerStepImage, split_args};
 pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};

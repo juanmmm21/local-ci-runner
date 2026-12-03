@@ -194,6 +194,8 @@ pub async fn run_job(
     cancel: CancelToken,
     mut on_event: impl FnMut(JobEvent<'_>),
 ) -> Result<JobResult, JobError> {
+    // `hashFiles` lee el workspace en el PC: es la misma carpeta que ve el contenedor.
+    job.set_workspace(Some(spec.workspace.clone()));
     let continue_on_error = job.job_continue_on_error()?;
     if !job.job_condition()? {
         return Ok(JobResult {
