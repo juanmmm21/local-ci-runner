@@ -36,6 +36,45 @@ fn pid_path(slot: usize) -> String {
     format!("{RUNNER_TEMP_DIR}/step-{slot}.pid")
 }
 
+/// Orden y entorno del `exec` de un paso, con [`PID_WRAPPER`] delante. `sh` (dash, ash) borra
+/// del entorno las variables cuyo nombre no vale en shell, como `INPUT_RESTORE-KEYS` o
+/// `INPUT_FETCH-DEPTH`, que las acciones sí leen: ésas pasan por `env NOMBRE=valor` después del
+/// envoltorio, que ya no toca el entorno.
+fn wrapped_command(
+    env: &[(String, String)],
+    argv: &[String],
+    slot: usize,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let (kept, unsafe_names): (Vec<_>, Vec<_>) = env
+        .iter()
+        .cloned()
+        .partition(|(name, _)| is_shell_name(name));
+    let mut command = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        PID_WRAPPER.to_owned(),
+        pid_path(slot),
+    ];
+    if !unsafe_names.is_empty() {
+        command.push("env".to_owned());
+        command.extend(
+            unsafe_names
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
+    }
+    command.extend(argv.iter().cloned());
+    (kept, command)
+}
+
+fn is_shell_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Mata lo que quede vivo del paso del hueco `slot` (ver [`crate::StepPhase::slot`]) por tiempo
 /// agotado o cancelación: su árbol de procesos o, si es una acción de Docker, su contenedor. Si
 /// el paso ya terminó no hace nada.
@@ -291,13 +330,7 @@ pub async fn run_step(
                 .await?
         }
         None => {
-            let mut argv = vec![
-                "sh".to_owned(),
-                "-c".to_owned(),
-                PID_WRAPPER.to_owned(),
-                pid_path(step.slot),
-            ];
-            argv.extend(step.argv.iter().cloned());
+            let (env, argv) = wrapped_command(&env, &step.argv, step.slot);
             container
                 .exec(
                     &ExecRequest {
@@ -353,4 +386,40 @@ pub async fn run_step(
         commands,
         command_failed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(name: &str, value: &str) -> (String, String) {
+        (name.to_owned(), value.to_owned())
+    }
+
+    #[test]
+    fn variables_sh_would_drop_go_through_env() {
+        let env = [
+            pair("INPUT_KEY", "deps-1"),
+            pair("INPUT_RESTORE-KEYS", "deps-\nother-"),
+            pair("_OK1", "x"),
+            pair("1BAD", "y"),
+        ];
+        let argv = ["/usr/bin/node".to_owned(), "main.js".to_owned()];
+        let (kept, command) = wrapped_command(&env, &argv, 3);
+        assert_eq!(kept, [pair("INPUT_KEY", "deps-1"), pair("_OK1", "x")]);
+        assert_eq!(
+            command[3..],
+            [
+                pid_path(3),
+                "env".to_owned(),
+                "INPUT_RESTORE-KEYS=deps-\nother-".to_owned(),
+                "1BAD=y".to_owned(),
+                "/usr/bin/node".to_owned(),
+                "main.js".to_owned(),
+            ]
+        );
+        // Sin nombres raros no hace falta `env`.
+        let (_, command) = wrapped_command(&env[..1], &argv, 3);
+        assert_eq!(command[4..], argv);
+    }
 }
