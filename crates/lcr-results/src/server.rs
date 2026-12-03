@@ -1,0 +1,978 @@
+//! El servidor HTTP: Twirp con JSON en `/twirp/<servicio>/<método>` y blobs en
+//! `/_lcr/blobs/<id>`, con un id aleatorio que hace de permiso como la SAS de una URL firmada.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_util::io::ReaderStream;
+
+use crate::ResultsError;
+use crate::blob::{BlockRef, parse_block_list};
+use crate::cache::{CacheEntry, CacheStore, MAX_ENTRY_BYTES, discard, now_millis};
+use crate::token::{hex, issue_token, random_hex};
+
+const CACHE_SERVICE: &str = "github.actions.results.api.v1.CacheService";
+const ARTIFACT_SERVICE: &str = "github.actions.results.api.v1.ArtifactService";
+const BLOB_PATH: &str = "_lcr/blobs";
+/// Máximo de claves por búsqueda (la principal y nueve `restore-keys`), como GitHub.
+const MAX_KEYS: usize = 10;
+const MAX_KEY_LENGTH: usize = 512;
+/// Tope del XML de `Put Block List`: 10 GiB en bloques de 4 MiB son unos 150 KiB.
+const MAX_BLOCK_LIST_BYTES: usize = 4 * 1024 * 1024;
+
+/// A qué tiene derecho el token de un job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobGrant {
+    /// `owner/repo`: las cachés nunca se cruzan entre repositorios.
+    pub repository: String,
+    /// Ref del job, donde se guardan sus cachés y la primera donde se buscan.
+    pub git_ref: String,
+    /// Refs donde se busca después, en orden: la base de un pull request y la rama por defecto.
+    pub fallback_refs: Vec<String>,
+    pub run_id: u64,
+}
+
+/// Token de un job y dónde usarlo. Al soltarlo se revoca y se borran sus subidas sin terminar.
+#[derive(Debug)]
+pub struct JobAccess {
+    token: String,
+    results_url: String,
+    shared: Arc<Shared>,
+}
+
+impl JobAccess {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// `ACTIONS_RESULTS_URL`, con la barra final.
+    pub fn results_url(&self) -> &str {
+        &self.results_url
+    }
+}
+
+impl Drop for JobAccess {
+    fn drop(&mut self) {
+        self.shared.revoke(&self.token);
+    }
+}
+
+/// El servicio en marcha. Se para con [`ResultsServer::shutdown`] o al soltarlo.
+#[derive(Debug)]
+pub struct ResultsServer {
+    shared: Arc<Shared>,
+    url: String,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl ResultsServer {
+    /// Arranca el servicio en `ip` (la pasarela de Docker; `127.0.0.1` en las pruebas) y un
+    /// puerto libre, con el almacén en `root`.
+    pub async fn start(ip: IpAddr, root: &Path) -> Result<Self, ResultsError> {
+        let cache = CacheStore::open(root)?;
+        let listener = TcpListener::bind((ip, 0))
+            .await
+            .map_err(|source| ResultsError::Bind {
+                addr: ip.to_string(),
+                source,
+            })?;
+        let addr: SocketAddr = listener.local_addr().map_err(|source| ResultsError::Bind {
+            addr: ip.to_string(),
+            source,
+        })?;
+        let url = format!("http://{addr}/");
+        let shared = Arc::new(Shared {
+            cache,
+            url: url.clone(),
+            inner: Mutex::new(Inner::default()),
+        });
+        let app = Router::new()
+            .route("/twirp/{service}/{method}", post(twirp))
+            .route(
+                &format!("/{BLOB_PATH}/{{id}}"),
+                get(download_blob).put(upload_blob),
+            )
+            .with_state(Arc::clone(&shared));
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    // Si se suelta el emisor sin mandar nada, también es hora de parar.
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        Ok(Self {
+            shared,
+            url,
+            stop: Some(stop),
+            task: Some(task),
+        })
+    }
+
+    /// `http://<ip>:<puerto>/`.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Emite el token de un job.
+    pub fn grant(&self, grant: JobGrant) -> Result<JobAccess, ResultsError> {
+        let job_backend_id = random_hex(16)?;
+        let token = issue_token(&format!("lcr-{}", grant.run_id), &job_backend_id)?;
+        let mut refs = vec![grant.git_ref.clone()];
+        for fallback in grant.fallback_refs {
+            if !refs.contains(&fallback) {
+                refs.push(fallback);
+            }
+        }
+        self.shared
+            .lock()
+            .map_err(|error| ResultsError::Stopped(error.message))?
+            .grants
+            .insert(
+                token.clone(),
+                Grant {
+                    repository: grant.repository,
+                    refs,
+                },
+            );
+        Ok(JobAccess {
+            token,
+            results_url: self.url.clone(),
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
+    /// Deja de aceptar conexiones y espera a que terminen las que haya.
+    pub async fn shutdown(mut self) -> Result<(), ResultsError> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        match self.task.take() {
+            Some(task) => match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(ResultsError::Stopped(error.to_string())),
+                Err(error) => Err(ResultsError::Stopped(error.to_string())),
+            },
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ResultsServer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Shared {
+    cache: CacheStore,
+    url: String,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    grants: HashMap<String, Grant>,
+    blobs: HashMap<String, Blob>,
+    /// Entradas que se están subiendo, con el id de su blob: nadie más puede reservarlas.
+    reservations: HashMap<EntryId, String>,
+}
+
+#[derive(Debug, Clone)]
+struct Grant {
+    repository: String,
+    /// La primera es la del job.
+    refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EntryId {
+    repository: String,
+    git_ref: String,
+    key: String,
+    version: String,
+}
+
+#[derive(Debug)]
+enum Blob {
+    Upload(Upload),
+    Download { token: String, path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+struct Upload {
+    token: String,
+    dir: PathBuf,
+    /// Si ya tiene contenido confirmado (`Put Blob` o `Put Block List`).
+    committed: bool,
+}
+
+/// El mutex envenenado solo puede venir de un pánico en otro hilo: se informa, no se propaga.
+#[derive(Debug)]
+struct Poisoned {
+    message: String,
+}
+
+impl Shared {
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>, Poisoned> {
+        self.inner.lock().map_err(|error| Poisoned {
+            message: error.to_string(),
+        })
+    }
+
+    fn blob_url(&self, id: &str) -> String {
+        format!("{}{BLOB_PATH}/{id}", self.url)
+    }
+
+    fn revoke(&self, token: &str) {
+        let Ok(mut inner) = self.lock() else {
+            return;
+        };
+        inner.grants.remove(token);
+        let mut dirs = Vec::new();
+        inner.blobs.retain(|_, blob| match blob {
+            Blob::Upload(upload) if upload.token == token => {
+                dirs.push(upload.dir.clone());
+                false
+            }
+            Blob::Download { token: owner, .. } => owner != token,
+            Blob::Upload(_) => true,
+        });
+        let Inner {
+            blobs,
+            reservations,
+            ..
+        } = &mut *inner;
+        reservations.retain(|_, blob| blobs.contains_key(blob));
+        drop(inner);
+        for dir in dirs {
+            discard(&dir);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Twirp
+
+/// Error de Twirp: `{"code": "...", "msg": "..."}` con el estado HTTP de su código.
+#[derive(Debug)]
+struct TwirpError {
+    code: &'static str,
+    msg: String,
+}
+
+impl TwirpError {
+    fn new(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            code,
+            msg: msg.into(),
+        }
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self::new("internal", error.to_string())
+    }
+}
+
+impl From<Poisoned> for TwirpError {
+    fn from(error: Poisoned) -> Self {
+        Self::internal(error.message)
+    }
+}
+
+impl IntoResponse for TwirpError {
+    fn into_response(self) -> Response {
+        let status = match self.code {
+            "unauthenticated" => StatusCode::UNAUTHORIZED,
+            "bad_route" | "not_found" => StatusCode::NOT_FOUND,
+            "invalid_argument" | "malformed" => StatusCode::BAD_REQUEST,
+            "unimplemented" => StatusCode::NOT_IMPLEMENTED,
+            "resource_exhausted" => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({ "code": self.code, "msg": self.msg }).to_string(),
+        )
+            .into_response()
+    }
+}
+
+async fn twirp(
+    State(shared): State<Arc<Shared>>,
+    UrlPath((service, method)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match twirp_call(shared, &service, &method, &headers, &body).await {
+        Ok(value) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            value.to_string(),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn twirp_call(
+    shared: Arc<Shared>,
+    service: &str,
+    method: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<serde_json::Value, TwirpError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .ok_or_else(|| TwirpError::new("unauthenticated", "missing bearer token"))?
+        .to_owned();
+    let grant = shared
+        .lock()?
+        .grants
+        .get(&token)
+        .cloned()
+        .ok_or_else(|| TwirpError::new("unauthenticated", "unknown or expired token"))?;
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/protobuf"))
+    {
+        return Err(TwirpError::new(
+            "malformed",
+            "lcr only speaks Twirp with JSON (application/json)",
+        ));
+    }
+    let caller = Caller {
+        token,
+        grant,
+        shared,
+    };
+    match (service, method) {
+        (CACHE_SERVICE, "GetCacheEntryDownloadURL") => {
+            let request = parse(body)?;
+            Ok(json!(caller.cache_download_url(request).await?))
+        }
+        (CACHE_SERVICE, "CreateCacheEntry") => {
+            let request = parse(body)?;
+            Ok(json!(caller.create_cache_entry(request).await?))
+        }
+        (CACHE_SERVICE, "FinalizeCacheEntryUpload") => {
+            let request = parse(body)?;
+            Ok(json!(caller.finalize_cache_entry(request).await?))
+        }
+        (ARTIFACT_SERVICE, _) => Err(TwirpError::new(
+            "unimplemented",
+            format!(
+                "{method}: artifacts are not supported by lcr yet (ADR 0007), \
+                 so this step cannot upload or download them"
+            ),
+        )),
+        _ => Err(TwirpError::new(
+            "bad_route",
+            format!("no such method: {service}/{method}"),
+        )),
+    }
+}
+
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, TwirpError> {
+    serde_json::from_slice(body)
+        .map_err(|error| TwirpError::new("malformed", format!("invalid request body: {error}")))
+}
+
+/// Los `int64` de protobuf llegan en JSON como cadena o como número.
+fn int64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Int64 {
+        Number(i64),
+        Text(String),
+    }
+    match Int64::deserialize(deserializer)? {
+        Int64::Number(number) => Ok(number),
+        Int64::Text(text) => text.parse().map_err(serde::de::Error::custom),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GetCacheEntryDownloadUrlRequest {
+    key: String,
+    #[serde(default, alias = "restoreKeys")]
+    restore_keys: Vec<String>,
+    version: String,
+}
+
+#[derive(Debug, Serialize)]
+struct GetCacheEntryDownloadUrlResponse {
+    ok: bool,
+    signed_download_url: String,
+    matched_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCacheEntryRequest {
+    key: String,
+    version: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateCacheEntryResponse {
+    ok: bool,
+    signed_upload_url: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FinalizeCacheEntryUploadRequest {
+    key: String,
+    version: String,
+    #[serde(alias = "sizeBytes", deserialize_with = "int64")]
+    size_bytes: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct FinalizeCacheEntryUploadResponse {
+    ok: bool,
+    /// `int64` va como cadena en el JSON de protobuf.
+    entry_id: String,
+    message: String,
+}
+
+fn check_key(key: &str) -> Result<(), TwirpError> {
+    if key.is_empty() || key.len() > MAX_KEY_LENGTH || key.contains(',') {
+        return Err(TwirpError::new(
+            "invalid_argument",
+            format!("invalid cache key `{key}`: 1 to {MAX_KEY_LENGTH} characters, no commas"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_version(version: &str) -> Result<(), TwirpError> {
+    if version.is_empty() {
+        return Err(TwirpError::new("invalid_argument", "missing cache version"));
+    }
+    Ok(())
+}
+
+/// Una llamada ya autenticada.
+struct Caller {
+    token: String,
+    grant: Grant,
+    shared: Arc<Shared>,
+}
+
+impl Caller {
+    fn write_ref(&self) -> &str {
+        self.grant.refs.first().map_or("", String::as_str)
+    }
+
+    fn entry_id(&self, key: &str, version: &str) -> EntryId {
+        EntryId {
+            repository: self.grant.repository.clone(),
+            git_ref: self.write_ref().to_owned(),
+            key: key.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    async fn cache_download_url(
+        &self,
+        request: GetCacheEntryDownloadUrlRequest,
+    ) -> Result<GetCacheEntryDownloadUrlResponse, TwirpError> {
+        let mut keys = vec![request.key];
+        keys.extend(request.restore_keys);
+        if keys.len() > MAX_KEYS {
+            return Err(TwirpError::new(
+                "invalid_argument",
+                format!("at most {MAX_KEYS} keys can be looked up"),
+            ));
+        }
+        for key in &keys {
+            check_key(key)?;
+        }
+        check_version(&request.version)?;
+        let shared = Arc::clone(&self.shared);
+        let grant = self.grant.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            shared
+                .cache
+                .find(&grant.repository, &grant.refs, &keys, &request.version)
+        })
+        .await
+        .map_err(TwirpError::internal)?
+        .map_err(TwirpError::internal)?;
+        let Some(found) = found else {
+            return Ok(GetCacheEntryDownloadUrlResponse {
+                ok: false,
+                signed_download_url: String::new(),
+                matched_key: String::new(),
+            });
+        };
+        let id = random_hex(16).map_err(TwirpError::internal)?;
+        self.shared.lock()?.blobs.insert(
+            id.clone(),
+            Blob::Download {
+                token: self.token.clone(),
+                path: found.archive,
+            },
+        );
+        Ok(GetCacheEntryDownloadUrlResponse {
+            ok: true,
+            signed_download_url: self.shared.blob_url(&id),
+            matched_key: found.entry.key,
+        })
+    }
+
+    async fn create_cache_entry(
+        &self,
+        request: CreateCacheEntryRequest,
+    ) -> Result<CreateCacheEntryResponse, TwirpError> {
+        check_key(&request.key)?;
+        check_version(&request.version)?;
+        let refused = |message: &str| CreateCacheEntryResponse {
+            ok: false,
+            signed_upload_url: String::new(),
+            message: message.to_owned(),
+        };
+        let entry = self.entry_id(&request.key, &request.version);
+        if self.shared.lock()?.reservations.contains_key(&entry) {
+            return Ok(refused(
+                "another job is already uploading a cache entry with this key and version",
+            ));
+        }
+        if self.shared.cache.contains(
+            &entry.repository,
+            &entry.git_ref,
+            &entry.key,
+            &entry.version,
+        ) {
+            return Ok(refused(
+                "a cache entry with this key and version already exists",
+            ));
+        }
+        let dir = self
+            .shared
+            .cache
+            .new_upload()
+            .map_err(TwirpError::internal)?;
+        let id = random_hex(16).map_err(TwirpError::internal)?;
+        let mut inner = self.shared.lock()?;
+        // Otra reserva pudo colarse mientras se creaba la carpeta.
+        if inner.reservations.contains_key(&entry) {
+            drop(inner);
+            discard(&dir);
+            return Ok(refused(
+                "another job is already uploading a cache entry with this key and version",
+            ));
+        }
+        inner.reservations.insert(entry, id.clone());
+        inner.blobs.insert(
+            id.clone(),
+            Blob::Upload(Upload {
+                token: self.token.clone(),
+                dir,
+                committed: false,
+            }),
+        );
+        Ok(CreateCacheEntryResponse {
+            ok: true,
+            signed_upload_url: self.shared.blob_url(&id),
+            message: String::new(),
+        })
+    }
+
+    async fn finalize_cache_entry(
+        &self,
+        request: FinalizeCacheEntryUploadRequest,
+    ) -> Result<FinalizeCacheEntryUploadResponse, TwirpError> {
+        check_key(&request.key)?;
+        check_version(&request.version)?;
+        let refused = |message: String| FinalizeCacheEntryUploadResponse {
+            ok: false,
+            entry_id: String::new(),
+            message,
+        };
+        let entry_id = self.entry_id(&request.key, &request.version);
+        let upload = {
+            let mut inner = self.shared.lock()?;
+            let Some(blob_id) = inner.reservations.get(&entry_id).cloned() else {
+                return Ok(refused(
+                    "no upload was reserved for this key and version".to_owned(),
+                ));
+            };
+            let upload = match inner.blobs.get(&blob_id) {
+                Some(Blob::Upload(upload)) if upload.token == self.token => upload.clone(),
+                _ => {
+                    return Ok(refused(
+                        "the upload for this key and version belongs to another job".to_owned(),
+                    ));
+                }
+            };
+            if !upload.committed {
+                return Ok(refused(
+                    "nothing was uploaded for this key and version".to_owned(),
+                ));
+            }
+            inner.reservations.remove(&entry_id);
+            inner.blobs.remove(&blob_id);
+            upload
+        };
+        let archive = CacheStore::upload_archive(&upload.dir);
+        let size = tokio::fs::metadata(&archive)
+            .await
+            .map_err(TwirpError::internal)?
+            .len();
+        if u64::try_from(request.size_bytes).ok() != Some(size) {
+            discard(&upload.dir);
+            return Ok(refused(format!(
+                "the upload has {size} bytes but the request says {}",
+                request.size_bytes
+            )));
+        }
+        let created_at = now_millis();
+        let entry = CacheEntry {
+            id: i64::try_from(created_at).unwrap_or(i64::MAX),
+            key: request.key,
+            version: request.version,
+            size_bytes: size,
+            created_at,
+            git_ref: entry_id.git_ref,
+        };
+        let shared = Arc::clone(&self.shared);
+        let repository = entry_id.repository;
+        let stored = entry.clone();
+        let published = tokio::task::spawn_blocking(move || {
+            shared.cache.publish(&upload.dir, &repository, &stored)
+        })
+        .await
+        .map_err(TwirpError::internal)?
+        .map_err(TwirpError::internal)?;
+        if !published {
+            return Ok(refused(
+                "a cache entry with this key and version already exists".to_owned(),
+            ));
+        }
+        Ok(FinalizeCacheEntryUploadResponse {
+            ok: true,
+            entry_id: entry.id.to_string(),
+            message: String::new(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Blobs
+
+/// Error de blob con el cuerpo XML de Azure, que el SDK convierte en un error legible.
+#[derive(Debug)]
+struct BlobError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl BlobError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "BlobNotFound",
+            "the blob does not exist or its URL has expired",
+        )
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            error.to_string(),
+        )
+    }
+}
+
+impl From<Poisoned> for BlobError {
+    fn from(error: Poisoned) -> Self {
+        Self::internal(error.message)
+    }
+}
+
+impl IntoResponse for BlobError {
+    fn into_response(self) -> Response {
+        let message = self
+            .message
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error><Code>{}</Code>\
+             <Message>{message}</Message></Error>",
+            self.code
+        );
+        let mut response = (
+            self.status,
+            [(header::CONTENT_TYPE, "application/xml")],
+            body,
+        )
+            .into_response();
+        if let Ok(code) = HeaderValue::from_str(self.code) {
+            response.headers_mut().insert("x-ms-error-code", code);
+        }
+        response
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BlobQuery {
+    comp: Option<String>,
+    blockid: Option<String>,
+}
+
+async fn download_blob(
+    State(shared): State<Arc<Shared>>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    let path = match shared.lock() {
+        Ok(inner) => match inner.blobs.get(&id) {
+            Some(Blob::Download { path, .. }) => Some(path.clone()),
+            _ => None,
+        },
+        Err(error) => return BlobError::from(error).into_response(),
+    };
+    let Some(path) = path else {
+        return BlobError::not_found().into_response();
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return BlobError::not_found().into_response();
+        }
+        Err(error) => return BlobError::internal(error).into_response(),
+    };
+    let length = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(error) => return BlobError::internal(error).into_response(),
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, length.to_string()),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response()
+}
+
+async fn upload_blob(
+    State(shared): State<Arc<Shared>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<BlobQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match upload(shared, &id, query, &headers, body).await {
+        Ok(()) => {
+            let mut response = StatusCode::CREATED.into_response();
+            let headers = response.headers_mut();
+            if let Ok(Ok(request_id)) = random_hex(16).map(HeaderValue::try_from) {
+                headers.insert("x-ms-request-id", request_id);
+            }
+            headers.insert("x-ms-version", HeaderValue::from_static("2024-11-04"));
+            headers.insert(
+                "x-ms-request-server-encrypted",
+                HeaderValue::from_static("false"),
+            );
+            response
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn upload(
+    shared: Arc<Shared>,
+    id: &str,
+    query: BlobQuery,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(), BlobError> {
+    let dir = match shared.lock()?.blobs.get(id) {
+        Some(Blob::Upload(upload)) => upload.dir.clone(),
+        _ => return Err(BlobError::not_found()),
+    };
+    match query.comp.as_deref() {
+        None => {
+            let blob_type = headers
+                .get("x-ms-blob-type")
+                .and_then(|value| value.to_str().ok());
+            if blob_type != Some("BlockBlob") {
+                return Err(BlobError::new(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidHeaderValue",
+                    "only block blobs (x-ms-blob-type: BlockBlob) can be uploaded",
+                ));
+            }
+            let partial = dir.join("archive.part");
+            write_body(body, &partial, MAX_ENTRY_BYTES).await?;
+            tokio::fs::rename(&partial, CacheStore::upload_archive(&dir))
+                .await
+                .map_err(BlobError::internal)?;
+        }
+        Some("block") => {
+            let block_id = query.blockid.filter(|id| !id.is_empty()).ok_or_else(|| {
+                BlobError::new(
+                    StatusCode::BAD_REQUEST,
+                    "MissingRequiredQueryParameter",
+                    "Put Block needs a blockid",
+                )
+            })?;
+            let blocks = dir.join("blocks");
+            tokio::fs::create_dir_all(&blocks)
+                .await
+                .map_err(BlobError::internal)?;
+            write_body(
+                body,
+                &blocks.join(hex(block_id.as_bytes())),
+                MAX_ENTRY_BYTES,
+            )
+            .await?;
+            // Un bloque nuevo no cambia el contenido confirmado: en Azure solo lo hace la lista.
+            return Ok(());
+        }
+        Some("blocklist") => {
+            let bytes = axum::body::to_bytes(body, MAX_BLOCK_LIST_BYTES)
+                .await
+                .map_err(|error| {
+                    BlobError::new(StatusCode::BAD_REQUEST, "InvalidInput", error.to_string())
+                })?;
+            let xml = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                BlobError::new(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidXmlDocument",
+                    "the block list is not UTF-8",
+                )
+            })?;
+            let blocks = parse_block_list(&xml).map_err(|reason| {
+                BlobError::new(StatusCode::BAD_REQUEST, "InvalidXmlDocument", reason)
+            })?;
+            let target = dir.clone();
+            tokio::task::spawn_blocking(move || commit_blocks(&target, &blocks))
+                .await
+                .map_err(BlobError::internal)??;
+        }
+        Some(other) => {
+            return Err(BlobError::new(
+                StatusCode::BAD_REQUEST,
+                "InvalidQueryParameterValue",
+                format!("comp={other} is not supported"),
+            ));
+        }
+    }
+    if let Some(Blob::Upload(upload)) = shared.lock()?.blobs.get_mut(id) {
+        upload.committed = true;
+    }
+    Ok(())
+}
+
+/// Escribe el cuerpo en `path` sin pasar de `limit` bytes; si pasa, borra lo escrito.
+async fn write_body(body: Body, path: &Path, limit: u64) -> Result<u64, BlobError> {
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(BlobError::internal)?;
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+    let result = async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                BlobError::new(StatusCode::BAD_REQUEST, "InvalidInput", error.to_string())
+            })?;
+            total += chunk.len() as u64;
+            if total > limit {
+                return Err(BlobError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "RequestBodyTooLarge",
+                    format!("a cache entry can have at most {limit} bytes"),
+                ));
+            }
+            file.write_all(&chunk).await.map_err(BlobError::internal)?;
+        }
+        file.flush().await.map_err(BlobError::internal)
+    }
+    .await;
+    if let Err(error) = result {
+        drop(file);
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(error);
+    }
+    Ok(total)
+}
+
+/// `Put Block List`: junta los bloques en orden en el archivo de la subida.
+fn commit_blocks(dir: &Path, blocks: &[BlockRef]) -> Result<(), BlobError> {
+    let partial = dir.join("archive.part");
+    let mut output = std::fs::File::create(&partial).map_err(BlobError::internal)?;
+    let mut total: u64 = 0;
+    for block in blocks {
+        if let BlockRef::Committed(id) = block {
+            return Err(BlobError::new(
+                StatusCode::BAD_REQUEST,
+                "InvalidBlockList",
+                format!("block `{id}` was never committed here"),
+            ));
+        }
+        let path = dir.join("blocks").join(hex(block.id().as_bytes()));
+        let mut input = match std::fs::File::open(&path) {
+            Ok(input) => input,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BlobError::new(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidBlockList",
+                    format!("block `{}` was not uploaded", block.id()),
+                ));
+            }
+            Err(error) => return Err(BlobError::internal(error)),
+        };
+        total += std::io::copy(&mut input, &mut output).map_err(BlobError::internal)?;
+        if total > MAX_ENTRY_BYTES {
+            return Err(BlobError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "RequestBodyTooLarge",
+                format!("a cache entry can have at most {MAX_ENTRY_BYTES} bytes"),
+            ));
+        }
+    }
+    output.sync_all().map_err(BlobError::internal)?;
+    drop(output);
+    std::fs::rename(&partial, CacheStore::upload_archive(dir)).map_err(BlobError::internal)
+}

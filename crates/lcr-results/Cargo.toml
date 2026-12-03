@@ -1,0 +1,29 @@
+[package]
+name = "lcr-results"
+description = "A local stand-in for the GitHub Actions results service: cache entries and artifacts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+base64 = "0.22"
+futures-util.workspace = true
+getrandom = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "fs", "io-util", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
