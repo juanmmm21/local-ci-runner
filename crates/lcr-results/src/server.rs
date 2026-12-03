@@ -23,8 +23,10 @@ use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 
 use crate::ResultsError;
+use crate::artifact::{Artifact, ArtifactStore, NewArtifact, expiry};
 use crate::blob::{BlockRef, parse_block_list};
 use crate::cache::{CacheEntry, CacheStore, MAX_ENTRY_BYTES, discard, now_millis};
+use crate::time::{format_rfc3339, parse_rfc3339};
 use crate::token::{hex, issue_token, random_hex};
 
 const CACHE_SERVICE: &str = "github.actions.results.api.v1.CacheService";
@@ -35,6 +37,8 @@ const MAX_KEYS: usize = 10;
 const MAX_KEY_LENGTH: usize = 512;
 /// Tope del XML de `Put Block List`: 10 GiB en bloques de 4 MiB son unos 150 KiB.
 const MAX_BLOCK_LIST_BYTES: usize = 4 * 1024 * 1024;
+/// Lo que manda `upload-artifact` cuando el contenido es un zip.
+const ZIP_MIME: &str = "application/zip";
 
 /// A qué tiene derecho el token de un job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +49,7 @@ pub struct JobGrant {
     pub git_ref: String,
     /// Refs donde se busca después, en orden: la base de un pull request y la rama por defecto.
     pub fallback_refs: Vec<String>,
+    /// Ejecución del job: sus artefactos los ven todos los jobs de la misma ejecución.
     pub run_id: u64,
 }
 
@@ -87,6 +92,7 @@ impl ResultsServer {
     /// puerto libre, con el almacén en `root`.
     pub async fn start(ip: IpAddr, root: &Path) -> Result<Self, ResultsError> {
         let cache = CacheStore::open(root)?;
+        let artifacts = ArtifactStore::open(root, now_millis())?;
         let listener = TcpListener::bind((ip, 0))
             .await
             .map_err(|source| ResultsError::Bind {
@@ -100,6 +106,7 @@ impl ResultsServer {
         let url = format!("http://{addr}/");
         let shared = Arc::new(Shared {
             cache,
+            artifacts,
             url: url.clone(),
             inner: Mutex::new(Inner::default()),
         });
@@ -135,7 +142,7 @@ impl ResultsServer {
     /// Emite el token de un job.
     pub fn grant(&self, grant: JobGrant) -> Result<JobAccess, ResultsError> {
         let job_backend_id = random_hex(16)?;
-        let token = issue_token(&format!("lcr-{}", grant.run_id), &job_backend_id)?;
+        let token = issue_token(&run_backend_id(grant.run_id), &job_backend_id)?;
         let mut refs = vec![grant.git_ref.clone()];
         for fallback in grant.fallback_refs {
             if !refs.contains(&fallback) {
@@ -151,6 +158,8 @@ impl ResultsServer {
                 Grant {
                     repository: grant.repository,
                     refs,
+                    run_id: grant.run_id,
+                    job_backend_id,
                 },
             );
         Ok(JobAccess {
@@ -158,6 +167,16 @@ impl ResultsServer {
             results_url: self.url.clone(),
             shared: Arc::clone(&self.shared),
         })
+    }
+
+    /// Carpeta con los artefactos de una ejecución (puede no existir si no subió ninguno).
+    pub fn artifacts_dir(&self, run_id: u64) -> PathBuf {
+        self.shared.artifacts.run_dir(run_id)
+    }
+
+    /// Artefactos vivos de una ejecución, por id.
+    pub fn artifacts(&self, run_id: u64) -> Result<Vec<Artifact>, ResultsError> {
+        self.shared.artifacts.list(run_id, now_millis())
     }
 
     /// Deja de aceptar conexiones y espera a que terminen las que haya.
@@ -187,6 +206,7 @@ impl Drop for ResultsServer {
 #[derive(Debug)]
 struct Shared {
     cache: CacheStore,
+    artifacts: ArtifactStore,
     url: String,
     inner: Mutex<Inner>,
 }
@@ -197,6 +217,15 @@ struct Inner {
     blobs: HashMap<String, Blob>,
     /// Entradas que se están subiendo, con el id de su blob: nadie más puede reservarlas.
     reservations: HashMap<EntryId, String>,
+    /// Artefactos que se están subiendo, por ejecución y nombre, con el id de su blob.
+    artifact_uploads: HashMap<(u64, String), PendingArtifact>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingArtifact {
+    blob: String,
+    mime_type: String,
+    expires_at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +233,8 @@ struct Grant {
     repository: String,
     /// La primera es la del job.
     refs: Vec<String>,
+    run_id: u64,
+    job_backend_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -217,7 +248,16 @@ struct EntryId {
 #[derive(Debug)]
 enum Blob {
     Upload(Upload),
-    Download { token: String, path: PathBuf },
+    Download(Download),
+}
+
+#[derive(Debug, Clone)]
+struct Download {
+    token: String,
+    path: PathBuf,
+    content_type: String,
+    /// Para `Content-Disposition`: `download-artifact` guarda con ese nombre lo que no es zip.
+    file_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,15 +296,17 @@ impl Shared {
                 dirs.push(upload.dir.clone());
                 false
             }
-            Blob::Download { token: owner, .. } => owner != token,
+            Blob::Download(download) => download.token != token,
             Blob::Upload(_) => true,
         });
         let Inner {
             blobs,
             reservations,
+            artifact_uploads,
             ..
         } = &mut *inner;
         reservations.retain(|_, blob| blobs.contains_key(blob));
+        artifact_uploads.retain(|_, pending| blobs.contains_key(&pending.blob));
         drop(inner);
         for dir in dirs {
             discard(&dir);
@@ -305,6 +347,9 @@ impl IntoResponse for TwirpError {
     fn into_response(self) -> Response {
         let status = match self.code {
             "unauthenticated" => StatusCode::UNAUTHORIZED,
+            "permission_denied" => StatusCode::FORBIDDEN,
+            "already_exists" => StatusCode::CONFLICT,
+            "failed_precondition" => StatusCode::PRECONDITION_FAILED,
             "bad_route" | "not_found" => StatusCode::NOT_FOUND,
             "invalid_argument" | "malformed" => StatusCode::BAD_REQUEST,
             "unimplemented" => StatusCode::NOT_IMPLEMENTED,
@@ -385,13 +430,26 @@ async fn twirp_call(
             let request = parse(body)?;
             Ok(json!(caller.finalize_cache_entry(request).await?))
         }
-        (ARTIFACT_SERVICE, _) => Err(TwirpError::new(
-            "unimplemented",
-            format!(
-                "{method}: artifacts are not supported by lcr yet (ADR 0007), \
-                 so this step cannot upload or download them"
-            ),
-        )),
+        (ARTIFACT_SERVICE, "CreateArtifact") => {
+            let request = parse(body)?;
+            Ok(json!(caller.create_artifact(request).await?))
+        }
+        (ARTIFACT_SERVICE, "FinalizeArtifact") => {
+            let request = parse(body)?;
+            Ok(json!(caller.finalize_artifact(request).await?))
+        }
+        (ARTIFACT_SERVICE, "ListArtifacts") => {
+            let request = parse(body)?;
+            Ok(json!(caller.list_artifacts(request).await?))
+        }
+        (ARTIFACT_SERVICE, "GetSignedArtifactURL") => {
+            let request = parse(body)?;
+            Ok(json!(caller.artifact_url(request).await?))
+        }
+        (ARTIFACT_SERVICE, "DeleteArtifact") => {
+            let request = parse(body)?;
+            Ok(json!(caller.delete_artifact(request).await?))
+        }
         _ => Err(TwirpError::new(
             "bad_route",
             format!("no such method: {service}/{method}"),
@@ -536,10 +594,12 @@ impl Caller {
         let id = random_hex(16).map_err(TwirpError::internal)?;
         self.shared.lock()?.blobs.insert(
             id.clone(),
-            Blob::Download {
+            Blob::Download(Download {
                 token: self.token.clone(),
                 path: found.archive,
-            },
+                content_type: "application/octet-stream".to_owned(),
+                file_name: None,
+            }),
         );
         Ok(GetCacheEntryDownloadUrlResponse {
             ok: true,
@@ -686,6 +746,461 @@ impl Caller {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Artefactos
+
+/// `google.protobuf.StringValue` en JSON es la cadena sin envolver; se acepta también envuelta.
+fn wrapped_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wrapped {
+        Plain(String),
+        Object { value: String },
+    }
+    Ok(
+        Option::<Wrapped>::deserialize(deserializer)?.map(|wrapped| match wrapped {
+            Wrapped::Plain(value) | Wrapped::Object { value } => value,
+        }),
+    )
+}
+
+/// `google.protobuf.Int64Value`: número o cadena, sin envolver o envuelto.
+fn wrapped_int64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wrapped {
+        Number(i64),
+        Text(String),
+        Object { value: serde_json::Value },
+    }
+    let Some(wrapped) = Option::<Wrapped>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let parsed = match wrapped {
+        Wrapped::Number(number) => Some(number),
+        Wrapped::Text(text) => text.parse().ok(),
+        Wrapped::Object { value } => match value {
+            serde_json::Value::Number(number) => number.as_i64(),
+            serde_json::Value::String(text) => text.parse().ok(),
+            _ => None,
+        },
+    };
+    parsed
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("expected an int64"))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateArtifactRequest {
+    #[serde(alias = "workflowRunBackendId")]
+    workflow_run_backend_id: String,
+    #[serde(alias = "workflowJobRunBackendId")]
+    workflow_job_run_backend_id: String,
+    name: String,
+    #[serde(default, alias = "expiresAt")]
+    expires_at: Option<String>,
+    #[serde(default, alias = "mimeType", deserialize_with = "wrapped_string")]
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateArtifactResponse {
+    ok: bool,
+    signed_upload_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FinalizeArtifactRequest {
+    #[serde(alias = "workflowRunBackendId")]
+    workflow_run_backend_id: String,
+    #[serde(alias = "workflowJobRunBackendId")]
+    workflow_job_run_backend_id: String,
+    name: String,
+    #[serde(deserialize_with = "int64")]
+    size: i64,
+    #[serde(default, deserialize_with = "wrapped_string")]
+    hash: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FinalizeArtifactResponse {
+    ok: bool,
+    artifact_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListArtifactsRequest {
+    #[serde(alias = "workflowRunBackendId")]
+    workflow_run_backend_id: String,
+    #[serde(default, alias = "nameFilter", deserialize_with = "wrapped_string")]
+    name_filter: Option<String>,
+    #[serde(default, alias = "idFilter", deserialize_with = "wrapped_int64")]
+    id_filter: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListArtifactsResponse {
+    artifacts: Vec<MonolithArtifact>,
+}
+
+#[derive(Debug, Serialize)]
+struct MonolithArtifact {
+    workflow_run_backend_id: String,
+    workflow_job_run_backend_id: String,
+    database_id: String,
+    name: String,
+    size: String,
+    created_at: String,
+    digest: String,
+}
+
+/// `GetSignedArtifactURL` y `DeleteArtifact` piden lo mismo.
+#[derive(Debug, Deserialize)]
+struct NamedArtifactRequest {
+    #[serde(alias = "workflowRunBackendId")]
+    workflow_run_backend_id: String,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+struct GetSignedArtifactUrlResponse {
+    signed_url: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteArtifactResponse {
+    ok: bool,
+    artifact_id: String,
+}
+
+fn run_backend_id(run_id: u64) -> String {
+    format!("lcr-{run_id}")
+}
+
+/// Los nombres los valida ya `upload-artifact`; aquí basta con que no estén vacíos ni rompan la
+/// cabecera de la bajada. En disco nunca se usan: las carpetas van por id.
+fn check_artifact_name(name: &str) -> Result<(), TwirpError> {
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        return Err(TwirpError::new(
+            "invalid_argument",
+            format!("invalid artifact name `{name}`"),
+        ));
+    }
+    Ok(())
+}
+
+impl Caller {
+    /// Los artefactos son de la ejecución del token: otra ejecución no se puede ni nombrar.
+    fn check_run(&self, run_backend_id: &str) -> Result<(), TwirpError> {
+        if run_backend_id != run_backend_id_of(&self.grant) {
+            return Err(TwirpError::new(
+                "permission_denied",
+                format!(
+                    "this job can only use the artifacts of its own run ({}), not `{run_backend_id}`",
+                    run_backend_id_of(&self.grant)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_job(&self, job_backend_id: &str) -> Result<(), TwirpError> {
+        if job_backend_id != self.grant.job_backend_id {
+            return Err(TwirpError::new(
+                "permission_denied",
+                "an artifact can only be uploaded by the job the token belongs to",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn stored_artifacts(&self) -> Result<Vec<Artifact>, TwirpError> {
+        let shared = Arc::clone(&self.shared);
+        let run_id = self.grant.run_id;
+        tokio::task::spawn_blocking(move || shared.artifacts.list(run_id, now_millis()))
+            .await
+            .map_err(TwirpError::internal)?
+            .map_err(TwirpError::internal)
+    }
+
+    async fn create_artifact(
+        &self,
+        request: CreateArtifactRequest,
+    ) -> Result<CreateArtifactResponse, TwirpError> {
+        self.check_run(&request.workflow_run_backend_id)?;
+        self.check_job(&request.workflow_job_run_backend_id)?;
+        check_artifact_name(&request.name)?;
+        let created_at = now_millis();
+        let requested_expiry = match request.expires_at.as_deref() {
+            Some(text) => Some(parse_rfc3339(text).ok_or_else(|| {
+                TwirpError::new("invalid_argument", format!("invalid expires_at `{text}`"))
+            })?),
+            None => None,
+        };
+        let already_exists = || {
+            TwirpError::new(
+                "already_exists",
+                format!(
+                    "an artifact named `{}` already exists in this run; \
+                     use a different name or `overwrite: true`",
+                    request.name
+                ),
+            )
+        };
+        let key = (self.grant.run_id, request.name.clone());
+        if self.shared.lock()?.artifact_uploads.contains_key(&key) {
+            return Err(already_exists());
+        }
+        if self
+            .stored_artifacts()
+            .await?
+            .iter()
+            .any(|artifact| artifact.name == request.name)
+        {
+            return Err(already_exists());
+        }
+        let dir = self
+            .shared
+            .cache
+            .new_upload()
+            .map_err(TwirpError::internal)?;
+        let id = random_hex(16).map_err(TwirpError::internal)?;
+        let mut inner = self.shared.lock()?;
+        if inner.artifact_uploads.contains_key(&key) {
+            drop(inner);
+            discard(&dir);
+            return Err(already_exists());
+        }
+        inner.artifact_uploads.insert(
+            key,
+            PendingArtifact {
+                blob: id.clone(),
+                mime_type: request
+                    .mime_type
+                    .filter(|mime| !mime.trim().is_empty())
+                    .unwrap_or_else(|| ZIP_MIME.to_owned()),
+                expires_at: expiry(created_at, requested_expiry),
+            },
+        );
+        inner.blobs.insert(
+            id.clone(),
+            Blob::Upload(Upload {
+                token: self.token.clone(),
+                dir,
+                committed: false,
+            }),
+        );
+        Ok(CreateArtifactResponse {
+            ok: true,
+            signed_upload_url: self.shared.blob_url(&id),
+        })
+    }
+
+    async fn finalize_artifact(
+        &self,
+        request: FinalizeArtifactRequest,
+    ) -> Result<FinalizeArtifactResponse, TwirpError> {
+        self.check_run(&request.workflow_run_backend_id)?;
+        self.check_job(&request.workflow_job_run_backend_id)?;
+        let key = (self.grant.run_id, request.name.clone());
+        let (pending, upload) = {
+            let inner = self.shared.lock()?;
+            let Some(pending) = inner.artifact_uploads.get(&key).cloned() else {
+                return Err(TwirpError::new(
+                    "failed_precondition",
+                    format!("no upload was started for artifact `{}`", request.name),
+                ));
+            };
+            let upload = match inner.blobs.get(&pending.blob) {
+                Some(Blob::Upload(upload)) if upload.token == self.token => upload.clone(),
+                _ => {
+                    return Err(TwirpError::new(
+                        "permission_denied",
+                        "the upload of this artifact belongs to another job",
+                    ));
+                }
+            };
+            if !upload.committed {
+                return Err(TwirpError::new(
+                    "failed_precondition",
+                    format!("nothing was uploaded for artifact `{}`", request.name),
+                ));
+            }
+            (pending, upload)
+        };
+        // A partir de aquí la subida se publica o se tira: en ningún caso se puede reintentar.
+        {
+            let mut inner = self.shared.lock()?;
+            inner.artifact_uploads.remove(&key);
+            inner.blobs.remove(&pending.blob);
+        }
+        let content = ArtifactStore::upload_content(&upload.dir);
+        let hashed = content.clone();
+        let (size, digest) = tokio::task::spawn_blocking(move || file_digest(&hashed))
+            .await
+            .map_err(TwirpError::internal)?
+            .map_err(TwirpError::internal)?;
+        let rejected = |message: String| {
+            discard(&upload.dir);
+            TwirpError::new("invalid_argument", message)
+        };
+        if u64::try_from(request.size).ok() != Some(size) {
+            return Err(rejected(format!(
+                "artifact `{}` has {size} bytes but the request says {}",
+                request.name, request.size
+            )));
+        }
+        if let Some(hash) = request.hash.as_deref().filter(|hash| !hash.is_empty()) {
+            if !hash.eq_ignore_ascii_case(&digest) {
+                return Err(rejected(format!(
+                    "artifact `{}` arrived with digest {digest}, not {hash}: the upload was corrupted",
+                    request.name
+                )));
+            }
+        }
+        let new = NewArtifact {
+            name: request.name.clone(),
+            job_backend_id: self.grant.job_backend_id.clone(),
+            size_bytes: size,
+            digest,
+            mime_type: pending.mime_type,
+            created_at: now_millis(),
+            expires_at: pending.expires_at,
+        };
+        let shared = Arc::clone(&self.shared);
+        let run_id = self.grant.run_id;
+        let dir = upload.dir.clone();
+        let published =
+            tokio::task::spawn_blocking(move || shared.artifacts.publish(&dir, run_id, new))
+                .await
+                .map_err(TwirpError::internal)?
+                .map_err(TwirpError::internal)?;
+        match published {
+            Some(artifact) => Ok(FinalizeArtifactResponse {
+                ok: true,
+                artifact_id: artifact.id.to_string(),
+            }),
+            None => Err(TwirpError::new(
+                "already_exists",
+                format!(
+                    "an artifact named `{}` already exists in this run",
+                    request.name
+                ),
+            )),
+        }
+    }
+
+    async fn list_artifacts(
+        &self,
+        request: ListArtifactsRequest,
+    ) -> Result<ListArtifactsResponse, TwirpError> {
+        self.check_run(&request.workflow_run_backend_id)?;
+        let run_backend_id = run_backend_id_of(&self.grant);
+        let artifacts = self
+            .stored_artifacts()
+            .await?
+            .into_iter()
+            .filter(|artifact| {
+                request
+                    .name_filter
+                    .as_deref()
+                    .is_none_or(|name| artifact.name == name)
+                    && request.id_filter.is_none_or(|id| artifact.id == id)
+            })
+            .map(|artifact| MonolithArtifact {
+                workflow_run_backend_id: run_backend_id.clone(),
+                workflow_job_run_backend_id: artifact.job_backend_id,
+                database_id: artifact.id.to_string(),
+                name: artifact.name,
+                size: artifact.size_bytes.to_string(),
+                created_at: format_rfc3339(artifact.created_at),
+                digest: artifact.digest,
+            })
+            .collect();
+        Ok(ListArtifactsResponse { artifacts })
+    }
+
+    async fn artifact_url(
+        &self,
+        request: NamedArtifactRequest,
+    ) -> Result<GetSignedArtifactUrlResponse, TwirpError> {
+        self.check_run(&request.workflow_run_backend_id)?;
+        let artifact = self
+            .stored_artifacts()
+            .await?
+            .into_iter()
+            .find(|artifact| artifact.name == request.name)
+            .ok_or_else(|| artifact_not_found(&request.name))?;
+        let id = random_hex(16).map_err(TwirpError::internal)?;
+        let file_name = artifact.file_name();
+        self.shared.lock()?.blobs.insert(
+            id.clone(),
+            Blob::Download(Download {
+                token: self.token.clone(),
+                path: self
+                    .shared
+                    .artifacts
+                    .content_path(self.grant.run_id, artifact.id),
+                content_type: artifact.mime_type,
+                file_name: Some(file_name),
+            }),
+        );
+        Ok(GetSignedArtifactUrlResponse {
+            signed_url: self.shared.blob_url(&id),
+        })
+    }
+
+    async fn delete_artifact(
+        &self,
+        request: NamedArtifactRequest,
+    ) -> Result<DeleteArtifactResponse, TwirpError> {
+        self.check_run(&request.workflow_run_backend_id)?;
+        let shared = Arc::clone(&self.shared);
+        let run_id = self.grant.run_id;
+        let name = request.name.clone();
+        let deleted = tokio::task::spawn_blocking(move || shared.artifacts.delete(run_id, &name))
+            .await
+            .map_err(TwirpError::internal)?
+            .map_err(TwirpError::internal)?
+            .ok_or_else(|| artifact_not_found(&request.name))?;
+        Ok(DeleteArtifactResponse {
+            ok: true,
+            artifact_id: deleted.to_string(),
+        })
+    }
+}
+
+fn run_backend_id_of(grant: &Grant) -> String {
+    run_backend_id(grant.run_id)
+}
+
+fn artifact_not_found(name: &str) -> TwirpError {
+    TwirpError::new(
+        "not_found",
+        format!("artifact `{name}` does not exist in this run (or it has expired)"),
+    )
+}
+
+/// Tamaño y `sha256:<hex>` de un fichero, leyéndolo por trozos.
+fn file_digest(path: &Path) -> Result<(u64, String), ResultsError> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(ResultsError::io(path))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).map_err(ResultsError::io(path))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    Ok((size, format!("sha256:{}", hex(&hasher.finalize()))))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Blobs
 
 /// Error de blob con el cuerpo XML de Azure, que el SDK convierte en un error legible.
@@ -763,17 +1278,17 @@ async fn download_blob(
     State(shared): State<Arc<Shared>>,
     UrlPath(id): UrlPath<String>,
 ) -> Response {
-    let path = match shared.lock() {
+    let download = match shared.lock() {
         Ok(inner) => match inner.blobs.get(&id) {
-            Some(Blob::Download { path, .. }) => Some(path.clone()),
+            Some(Blob::Download(download)) => Some(download.clone()),
             _ => None,
         },
         Err(error) => return BlobError::from(error).into_response(),
     };
-    let Some(path) = path else {
+    let Some(download) = download else {
         return BlobError::not_found().into_response();
     };
-    let file = match tokio::fs::File::open(&path).await {
+    let file = match tokio::fs::File::open(&download.path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return BlobError::not_found().into_response();
@@ -784,15 +1299,36 @@ async fn download_blob(
         Ok(metadata) => metadata.len(),
         Err(error) => return BlobError::internal(error).into_response(),
     };
-    (
+    let mut response = (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_TYPE, download.content_type),
             (header::CONTENT_LENGTH, length.to_string()),
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
-        .into_response()
+        .into_response();
+    if let Some(name) = download.file_name {
+        if let Ok(value) = HeaderValue::from_str(&content_disposition(&name)) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    response
+}
+
+/// `attachment; filename*=UTF-8''…` (RFC 5987), que `download-artifact` prefiere y decodifica.
+fn content_disposition(name: &str) -> String {
+    let mut encoded = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename*=UTF-8''{encoded}")
 }
 
 async fn upload_blob(
@@ -922,7 +1458,7 @@ async fn write_body(body: Body, path: &Path, limit: u64) -> Result<u64, BlobErro
                 return Err(BlobError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "RequestBodyTooLarge",
-                    format!("a cache entry can have at most {limit} bytes"),
+                    format!("an upload can have at most {limit} bytes"),
                 ));
             }
             file.write_all(&chunk).await.map_err(BlobError::internal)?;
@@ -968,7 +1504,7 @@ fn commit_blocks(dir: &Path, blocks: &[BlockRef]) -> Result<(), BlobError> {
             return Err(BlobError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "RequestBodyTooLarge",
-                format!("a cache entry can have at most {MAX_ENTRY_BYTES} bytes"),
+                format!("an upload can have at most {MAX_ENTRY_BYTES} bytes"),
             ));
         }
     }
