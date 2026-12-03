@@ -19,8 +19,8 @@ use crate::container::{
     ContainerSpec, Engine, ExecError, ExecRequest, ImageStatus, JobContainer, OutputStream,
 };
 use crate::context::{
-    JobEnvironment, MAX_COMPOSITE_DEPTH, NodeRuntime, StepConclusion, StepError, StepPhase,
-    StepRecord, StepsState,
+    CheckoutSkip, JobEnvironment, MAX_COMPOSITE_DEPTH, NodeRuntime, StepConclusion, StepError,
+    StepPhase, StepRecord, StepsState,
 };
 use crate::docker_action::DockerStepImage;
 use crate::step::{StepRun, kill_step, prepare_job_files, prepare_step_image, run_step};
@@ -761,50 +761,89 @@ impl Driver<'_> {
                             event_index,
                             nested: frame.is_composite(),
                         };
-                        let state = frame.states.entry(index).or_default();
-                        let ran = run_one(
-                            self.container,
-                            job,
-                            index,
-                            phase,
-                            &frame.steps_state,
-                            status,
-                            StepLimits {
-                                job_deadline: self.deadline,
-                                outer: frame.deadline,
-                                cancel: (self.stop == Stop::Running).then_some(&mut self.cancel),
-                            },
-                            place,
-                            &mut self.masker,
-                            state,
-                            &mut result,
-                            &mut outputs,
-                            on_event,
-                        )
-                        .await?;
-                        if ran.started
-                            && phase == StepPhase::Main
-                            && job.has_phase(index, StepPhase::Post)
-                        {
-                            let state = frame.states.get(&index).cloned().unwrap_or_default();
-                            self.posts.push(PostStep {
-                                index,
-                                state,
-                                nested: frame.is_composite().then(|| {
-                                    (
-                                        Box::new(job.clone()),
-                                        frame.steps_state.clone(),
+                        let checkout = if phase == StepPhase::Main {
+                            job.checkout_skip(index, &frame.steps_state, status)
+                        } else {
+                            Ok(None)
+                        };
+                        match checkout {
+                            Ok(Some(CheckoutSkip::Skip {
+                                outputs: skipped,
+                                message,
+                            })) => {
+                                announce(place, &mut result, on_event);
+                                let entry = LogEntry::Runner(message);
+                                on_event(JobEvent::StepLog {
+                                    index: event_index,
+                                    entry: &entry,
+                                });
+                                result.log.push(entry);
+                                result.outcome = StepConclusion::Success;
+                                result.conclusion = StepConclusion::Success;
+                                outputs = skipped;
+                            }
+                            Err(error) => {
+                                announce(place, &mut result, on_event);
+                                fail_step(&mut result, &error.to_string(), event_index, on_event);
+                            }
+                            Ok(decision) => {
+                                let state = frame.states.entry(index).or_default();
+                                let ran = run_one(
+                                    self.container,
+                                    job,
+                                    index,
+                                    phase,
+                                    &frame.steps_state,
+                                    status,
+                                    StepLimits {
+                                        job_deadline: self.deadline,
+                                        outer: frame.deadline,
+                                        cancel: (self.stop == Stop::Running)
+                                            .then_some(&mut self.cancel),
+                                    },
+                                    place,
+                                    &mut self.masker,
+                                    state,
+                                    &mut result,
+                                    &mut outputs,
+                                    on_event,
+                                )
+                                .await?;
+                                if ran.started
+                                    && phase == StepPhase::Main
+                                    && job.has_phase(index, StepPhase::Post)
+                                {
+                                    let state =
+                                        frame.states.get(&index).cloned().unwrap_or_default();
+                                    self.posts.push(PostStep {
+                                        index,
+                                        state,
+                                        nested: frame.is_composite().then(|| {
+                                            (
+                                                Box::new(job.clone()),
+                                                frame.steps_state.clone(),
+                                                event_index,
+                                            )
+                                        }),
+                                    });
+                                }
+                                if frame.is_composite()
+                                    && matches!(ran.interrupted, Some(Interrupted::StepTimeout(_)))
+                                {
+                                    frame.timed_out = true;
+                                }
+                                self.interrupted(ran.interrupted, on_event);
+                                if let Some(CheckoutSkip::Run { message }) = decision {
+                                    runner_annotation(
+                                        &mut result,
+                                        AnnotationLevel::Notice,
+                                        message,
                                         event_index,
-                                    )
-                                }),
-                            });
+                                        on_event,
+                                    );
+                                }
+                            }
                         }
-                        if frame.is_composite()
-                            && matches!(ran.interrupted, Some(Interrupted::StepTimeout(_)))
-                        {
-                            frame.timed_out = true;
-                        }
-                        self.interrupted(ran.interrupted, on_event);
                     }
                 }
                 Err(error) => {

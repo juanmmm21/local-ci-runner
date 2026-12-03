@@ -323,6 +323,36 @@ pub struct PreparedStep {
     pub docker: Option<DockerRun>,
 }
 
+/// Qué hacer con un `actions/checkout` cuando el workspace ya es el checkout local (ADR 0008).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutSkip {
+    /// No se corre: el workspace ya tiene ese repo en ese commit. `outputs` son las que daría
+    /// la acción (`ref`, `commit`) y `message` lo que se dice en el log.
+    Skip {
+        outputs: IndexMap<String, String>,
+        message: String,
+    },
+    /// Se corre la acción de verdad (que sin token falla) y `message` dice por qué no se salta.
+    Run { message: String },
+}
+
+/// Entradas de `actions/checkout` que el checkout local ya cumple con cualquier valor: el
+/// token y las credenciales no hacen falta, la copia trae la historia entera y está limpia.
+const CHECKOUT_SATISFIED_INPUTS: &[&str] = &[
+    "token",
+    "ssh-key",
+    "ssh-known-hosts",
+    "ssh-strict",
+    "ssh-user",
+    "persist-credentials",
+    "clean",
+    "fetch-depth",
+    "fetch-tags",
+    "show-progress",
+    "set-safe-directory",
+    "github-server-url",
+];
+
 /// La acción de Docker de un paso: con manifiesto (`runs.using: docker`) o `uses: docker://`.
 #[derive(Debug, Clone, Copy)]
 enum DockerSource<'a> {
@@ -399,6 +429,9 @@ pub struct JobEnvironment {
     workspace: Option<PathBuf>,
     /// `github.token` y `secrets.GITHUB_TOKEN`, si el job tiene uno.
     github_token: Option<String>,
+    /// El workspace ya es el checkout del repo de la ejecución (`lcr run`): ver
+    /// [`JobEnvironment::checkout_skip`].
+    local_checkout: bool,
 }
 
 impl JobEnvironment {
@@ -502,6 +535,7 @@ impl JobEnvironment {
             runtime: None,
             workspace: None,
             github_token: None,
+            local_checkout: false,
         })
     }
 
@@ -665,6 +699,7 @@ impl JobEnvironment {
             runtime: self.runtime.clone(),
             workspace: self.workspace.clone(),
             github_token: self.github_token.clone(),
+            local_checkout: self.local_checkout,
         };
         Ok(CompositeStep {
             name,
@@ -755,6 +790,61 @@ impl JobEnvironment {
         }
         self.contexts.insert("secrets", ExprValue::Object(secrets));
         self.github_token = token;
+    }
+
+    /// Marca que el workspace ya es el checkout del repo y commit de la ejecución, como en
+    /// `lcr run`: entonces un `actions/checkout` de ese mismo repo no se corre (ADR 0008).
+    pub fn set_local_checkout(&mut self, local: bool) {
+        self.local_checkout = local;
+    }
+
+    /// Si el paso `index` es un `actions/checkout` y el workspace ya es el checkout local, dice
+    /// si se salta (y con qué salidas) o por qué no. `None` si no es un checkout, si el job no
+    /// corre sobre el checkout local o si tiene token propio: entonces se corre como en GitHub.
+    pub fn checkout_skip(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<Option<CheckoutSkip>, StepError> {
+        if !self.local_checkout || self.github_token.is_some() {
+            return Ok(None);
+        }
+        let Some(step) = self.steps.get(index) else {
+            return Ok(None);
+        };
+        let StepAction::Uses {
+            reference:
+                ActionRef::Remote {
+                    owner,
+                    repo,
+                    path: None,
+                    ..
+                },
+            with,
+        } = &step.action
+        else {
+            return Ok(None);
+        };
+        if !owner.eq_ignore_ascii_case("actions") || !repo.eq_ignore_ascii_case("checkout") {
+            return Ok(None);
+        }
+        let (_, _, contexts, _) = self.step_scope(index, steps, status)?;
+        let hash = |patterns: &[String]| self.hash_files(patterns);
+        let eval = EvalEnv {
+            status,
+            hash_files: Some(&hash),
+            ..EvalEnv::new(&contexts)
+        };
+        let mut inputs = IndexMap::new();
+        for (key, value) in with {
+            let rendered = render(value, &eval).map_err(|source| StepError::Expr {
+                path: self.step_path(index, &format!("with.{key}")),
+                source,
+            })?;
+            inputs.insert(key.to_ascii_lowercase(), rendered);
+        }
+        Ok(Some(checkout_decision(&self.run, &inputs)))
     }
 
     pub fn github_token(&self) -> Option<&str> {
@@ -1908,6 +1998,52 @@ fn github_context(
     }))
 }
 
+/// Decide con las entradas ya evaluadas (claves en minúsculas) de un `actions/checkout`.
+fn checkout_decision(run: &RunInfo, inputs: &IndexMap<String, String>) -> CheckoutSkip {
+    let token_needed = "it needs a token, and jobs run with `lcr run` have none";
+    let mut blockers = Vec::new();
+    for (key, value) in inputs {
+        let value = value.trim();
+        let same = match key.as_str() {
+            "repository" => value.is_empty() || value.eq_ignore_ascii_case(&run.repository),
+            "ref" => {
+                value.is_empty()
+                    || value == run.sha
+                    || value == run.git_ref
+                    || value == run.ref_name()
+                    || (value.len() >= 7 && run.sha.starts_with(value))
+            }
+            "path" => matches!(value, "" | "." | "./") || value == WORKSPACE_DIR,
+            key if CHECKOUT_SATISFIED_INPUTS.contains(&key) => true,
+            // `lfs`, `submodules`, `sparse-checkout`, `filter`… solo valen si no piden nada.
+            _ => matches!(value, "" | "false"),
+        };
+        if !same {
+            blockers.push(format!("`{key}: {value}`"));
+        }
+    }
+    if !blockers.is_empty() {
+        return CheckoutSkip::Run {
+            message: format!(
+                "actions/checkout runs for real because of {}: the workspace only holds the                  local checkout of {}, and {token_needed}",
+                blockers.join(", "),
+                run.repository
+            ),
+        };
+    }
+    let short = run.sha.get(..7).unwrap_or(&run.sha);
+    CheckoutSkip::Skip {
+        outputs: IndexMap::from([
+            ("ref".to_owned(), run.git_ref.clone()),
+            ("commit".to_owned(), run.sha.clone()),
+        ]),
+        message: format!(
+            "skipped: the workspace already holds the local checkout of {} at {short} (with              any uncommitted changes), so actions/checkout is not run; {token_needed}",
+            run.repository
+        ),
+    }
+}
+
 fn runner_context() -> ExprValue {
     ExprValue::from(json!({
         "name": "lcr",
@@ -2518,6 +2654,105 @@ runs:
             let step = prepare(&docker, index);
             assert_eq!(step.env["ACTIONS_RUNTIME_TOKEN"], runtime.token);
             assert_eq!(step.env["ACTIONS_RESULTS_URL"], runtime.results_url);
+        }
+    }
+
+    const CHECKOUTS: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Actions/Checkout@v5
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PAT }}
+          persist-credentials: false
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: .
+          lfs: false
+      - uses: actions/checkout@v4
+        with:
+          repository: juanmmm21/other
+          path: other
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.missing.ref }}
+      - uses: actions/setup-node@v4
+      - run: echo hi
+      - uses: actions/checkout/sub@v4
+"#;
+
+    fn checkout_skip(env: &JobEnvironment, index: usize) -> Option<CheckoutSkip> {
+        env.checkout_skip(index, &StepsState::default(), JobStatus::Success)
+            .expect("checkout decision")
+    }
+
+    #[test]
+    fn the_local_checkout_skips_actions_checkout_of_the_same_repo_and_commit() {
+        let mut env = job_env(CHECKOUTS, "build");
+        // Sin `set_local_checkout`, todo corre como en GitHub.
+        assert_eq!(checkout_skip(&env, 0), None);
+
+        env.set_local_checkout(true);
+        for index in [0, 1, 3] {
+            let Some(CheckoutSkip::Skip { outputs, message }) = checkout_skip(&env, index) else {
+                panic!("step {index} should be skipped");
+            };
+            assert_eq!(outputs["ref"], "refs/heads/main");
+            assert_eq!(outputs["commit"], "abc123");
+            assert!(
+                message.contains("local checkout of juanmmm21/local-ci-runner at abc123"),
+                "{message}"
+            );
+        }
+        let Some(CheckoutSkip::Run { message }) = checkout_skip(&env, 2) else {
+            panic!("another repo is checked out for real");
+        };
+        assert!(
+            message.starts_with(
+                "actions/checkout runs for real because of `repository: juanmmm21/other`, \
+                 `path: other`, `submodules: recursive`:"
+            ),
+            "{message}"
+        );
+        // Lo que no es `actions/checkout` (o es una subcarpeta suya) no se toca.
+        for index in [4, 5, 6] {
+            assert_eq!(checkout_skip(&env, index), None, "step {index}");
+        }
+
+        // Con token propio (la GitHub App, Fase 5) el checkout se corre de verdad.
+        env.set_github_token(Some("ghs_job".to_owned()));
+        assert_eq!(checkout_skip(&env, 0), None);
+    }
+
+    #[test]
+    fn checkout_refs_match_by_sha_prefix_ref_or_branch_name() {
+        let run = RunInfo {
+            sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..run_info()
+        };
+        for value in [
+            "0123456",
+            "0123456789abcdef0123456789abcdef01234567",
+            "main",
+            "refs/heads/main",
+        ] {
+            let inputs = IndexMap::from([("ref".to_owned(), value.to_owned())]);
+            assert!(
+                matches!(checkout_decision(&run, &inputs), CheckoutSkip::Skip { .. }),
+                "{value}"
+            );
+        }
+        for value in ["012345", "develop", "v1.0.0", "fedcba9"] {
+            let inputs = IndexMap::from([("ref".to_owned(), value.to_owned())]);
+            assert!(
+                matches!(checkout_decision(&run, &inputs), CheckoutSkip::Run { .. }),
+                "{value}"
+            );
         }
     }
 
