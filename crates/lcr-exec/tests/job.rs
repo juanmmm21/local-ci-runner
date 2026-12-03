@@ -16,6 +16,8 @@ use lcr_workflow::parse_workflow;
 use serde_json::json;
 
 const TEST_IMAGE: &str = "alpine:3";
+/// La imagen de verdad de los jobs, con `node`: hace falta para las acciones de JavaScript.
+const RUNNER_IMAGE: &str = "catthehacker/ubuntu:act-24.04";
 
 fn run_info() -> RunInfo {
     RunInfo {
@@ -37,8 +39,12 @@ fn run_info() -> RunInfo {
 
 /// Ejecuta el job `build` del workflow y comprueba que el log en directo coincide con el final.
 async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
+    run_on(TEST_IMAGE, yaml, name, cancel).await
+}
+
+async fn run_on(image: &str, yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
     let engine = Engine::connect().await.expect("docker");
-    engine.ensure_image(TEST_IMAGE).await.expect("image");
+    engine.ensure_image(image).await.expect("image");
     let host_dir: PathBuf =
         std::env::temp_dir().join(format!("lcr-test-job-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&host_dir).expect("workspace");
@@ -46,7 +52,7 @@ async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
     let mut job =
         JobEnvironment::new(&workflow, "build", None, &run_info(), &IndexMap::new()).expect("job");
     let owner = std::fs::metadata(&host_dir).expect("metadata");
-    let mut spec = ContainerSpec::new(TEST_IMAGE, name, host_dir.clone());
+    let mut spec = ContainerSpec::new(image, name, host_dir.clone());
     spec.workspace_owner = Some((owner.uid(), owner.gid()));
     let mut live_entries = 0usize;
     let mut finished = 0usize;
@@ -163,6 +169,7 @@ async fn conditions_continue_on_error_and_outputs() {
     assert_eq!(unsupported, [6]);
     assert!(texts(&result, 6)[0].starts_with("not supported: jobs.build.steps[6].uses"));
     assert!(texts(&result, 6)[0].contains("is a JavaScript action (node"));
+    assert!(texts(&result, 6)[0].contains("the job image has no `node`"));
     assert!(result.messages.iter().any(|entry| matches!(
         entry,
         LogEntry::Runner(text) if text.contains("action `actions/checkout@v4`")
@@ -229,6 +236,117 @@ jobs:
             .message
             .starts_with("jobs.build.steps[1].uses: unable to resolve action")
     );
+}
+
+const JAVASCRIPT: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the action
+        run: |
+          mkdir -p .github/actions/js
+          cat > .github/actions/js/action.yml <<'EOF'
+          name: js
+          inputs:
+            who:
+              required: true
+            greeting:
+              default: hello ${{ github.actor }}
+          outputs:
+            said: {}
+          runs:
+            using: node20
+            main: main.js
+            post: post.js
+            post-if: always()
+          EOF
+          cat > .github/actions/js/main.js <<'EOF'
+          const fs = require('fs');
+          const said = `${process.env.INPUT_GREETING}, ${process.env['INPUT_WHO']}`;
+          console.log(said);
+          console.log(`::add-mask::${process.env.INPUT_WHO}`);
+          console.log(`from ${process.env.GITHUB_ACTION_PATH} as ${process.env.GITHUB_ACTION}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `said=${said}\n`);
+          fs.appendFileSync(process.env.GITHUB_STATE, `started=${Date.now() > 0}\n`);
+          EOF
+          cat > .github/actions/js/post.js <<'EOF'
+          console.log(`post sees started=${process.env.STATE_started}`);
+          process.exit(process.env.STATE_started === 'true' ? 0 : 1);
+          EOF
+      - id: greet
+        uses: ./.github/actions/js
+        with:
+          who: secret-name
+      - run: echo "the action said ${{ steps.greet.outputs.said }}"
+      - run: exit 1
+"#;
+
+/// Una acción de JavaScript local: entradas con su `default` evaluado, salidas, máscaras, estado
+/// que pasa al `post`, y el `post` corriendo al final aunque el job haya fallado.
+#[tokio::test]
+#[ignore = "needs Docker and downloads catthehacker/ubuntu:act-24.04 (~570 MB) the first time"]
+async fn javascript_actions_run_with_inputs_outputs_and_post() {
+    let result = run_on(RUNNER_IMAGE, JAVASCRIPT, "javascript", CancelToken::never()).await;
+    use StepConclusion::{Failure, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Success, Success),
+            (Success, Success),
+            (Success, Success),
+            (Failure, Failure),
+            (Success, Success),
+        ]
+    );
+    let main = texts(&result, 1);
+    // La máscara vale desde que se pide, no hacia atrás.
+    assert_eq!(main[0], "hello juanmmm21, secret-name");
+    assert_eq!(
+        main[1],
+        "from /github/workspace/.github/actions/js as greet"
+    );
+    assert_eq!(texts(&result, 2), ["the action said hello juanmmm21, ***"]);
+    assert_eq!(result.steps[4].name, "Post Run ./.github/actions/js");
+    assert_eq!(result.steps[4].phase, lcr_exec::StepPhase::Post);
+    assert_eq!(texts(&result, 4), ["post sees started=true"]);
+    assert_eq!(result.conclusion, JobConclusion::Failure);
+}
+
+/// `actions/checkout` de verdad, con el `node` de la imagen, su `post` y el código de la acción
+/// de solo lectura. Sin la GitHub App (Fase 5) no hay `GITHUB_TOKEN`: el `default` de `token`
+/// queda vacío y checkout falla diciéndolo, igual que haría en GitHub sin token.
+#[tokio::test]
+#[ignore = "needs Docker, network access to GitHub and catthehacker/ubuntu:act-24.04"]
+async fn real_checkout_action_runs_and_asks_for_a_token() {
+    let yaml = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: juanmmm21/local-ci-runner
+          path: lcr
+      - if: always()
+        run: |
+          if touch /github/actions/actions/checkout/*/action.yml 2>/dev/null; then exit 1; fi
+          echo "action code is read-only"
+"#;
+    let result = run_on(RUNNER_IMAGE, yaml, "checkout", CancelToken::never()).await;
+    use StepConclusion::{Failure, Success};
+    assert_eq!(
+        outcomes(&result),
+        [(Failure, Failure), (Success, Success), (Success, Success)]
+    );
+    let checkout = texts(&result, 0);
+    assert!(checkout.contains(&"qualified repository = 'juanmmm21/local-ci-runner'".to_owned()));
+    assert!(checkout.contains(&"Input required and not supplied: token".to_owned()));
+    assert_eq!(texts(&result, 1), ["action code is read-only"]);
+    assert_eq!(result.steps[2].name, "Post Run actions/checkout@v4");
+    assert_eq!(result.steps[2].phase, lcr_exec::StepPhase::Post);
 }
 
 const STEP_TIMEOUT: &str = r#"
