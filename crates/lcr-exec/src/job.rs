@@ -191,9 +191,28 @@ pub async fn run_job(
     let timeout = job.job_timeout()?;
     let container = engine.start(spec).await?;
     let result = drive(&container, job, timeout, cancel, &mut on_event).await;
+    let returned = match spec.workspace_owner {
+        Some((uid, gid)) => container.chown_workspace(uid, gid).await.map(Some),
+        None => Ok(None),
+    };
     let removed = container.remove().await;
     let mut result = result?;
     removed?;
+    match returned? {
+        Some(0) | None => {}
+        Some(code) => job_message(
+            &mut result.messages,
+            &mut on_event,
+            AnnotationLevel::Warning,
+            format!(
+                "could not give the workspace back to {uid_gid} (chown exited with {code})",
+                uid_gid = spec
+                    .workspace_owner
+                    .map(|(uid, gid)| format!("{uid}:{gid}"))
+                    .unwrap_or_default()
+            ),
+        ),
+    }
     result.continue_on_error = continue_on_error;
     Ok(result)
 }

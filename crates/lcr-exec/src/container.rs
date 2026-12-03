@@ -122,6 +122,9 @@ pub struct ContainerSpec {
     /// Directorio del checkout en el host; se monta en [`WORKSPACE_DIR`].
     pub workspace: PathBuf,
     pub limits: ResourceLimits,
+    /// `uid:gid` a quien se devuelve el workspace al acabar el job. Los pasos corren como root y
+    /// lo que crean en el checkout es de root: sin esto, el usuario del host no podría borrarlo.
+    pub workspace_owner: Option<(u32, u32)>,
 }
 
 impl ContainerSpec {
@@ -131,6 +134,7 @@ impl ContainerSpec {
             job: job.into(),
             workspace,
             limits: ResourceLimits::default(),
+            workspace_owner: None,
         }
     }
 
@@ -422,6 +426,25 @@ impl JobContainer {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Devuelve todo el workspace montado a `uid:gid`. Devuelve el código de salida de `chown`.
+    pub async fn chown_workspace(&self, uid: u32, gid: u32) -> Result<i64, ExecError> {
+        let argv = [
+            "chown".to_owned(),
+            "-R".to_owned(),
+            format!("{uid}:{gid}"),
+            WORKSPACE_DIR.to_owned(),
+        ];
+        self.exec(
+            &ExecRequest {
+                argv: &argv,
+                env: &[],
+                working_dir: "/",
+            },
+            |_| {},
+        )
+        .await
     }
 
     /// Para el contenedor y lo borra junto con sus volúmenes anónimos.
