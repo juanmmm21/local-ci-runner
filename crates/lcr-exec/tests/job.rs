@@ -43,11 +43,29 @@ async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
 }
 
 async fn run_on(image: &str, yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
+    run_with_files(image, yaml, name, &[], cancel).await
+}
+
+/// Como [`run_on`], con ficheros puestos en el workspace antes de empezar (ruta relativa →
+/// contenido). Escribirlos desde un paso no vale para las acciones: el paso evaluaría sus
+/// `${{ }}` al escribirlas.
+async fn run_with_files(
+    image: &str,
+    yaml: &str,
+    name: &str,
+    files: &[(&str, &str)],
+    cancel: CancelToken,
+) -> JobResult {
     let engine = Engine::connect().await.expect("docker");
     engine.ensure_image(image).await.expect("image");
     let host_dir: PathBuf =
         std::env::temp_dir().join(format!("lcr-test-job-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&host_dir).expect("workspace");
+    for (path, contents) in files {
+        let path = host_dir.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("action dir");
+        std::fs::write(path, contents).expect("action file");
+    }
     let workflow = parse_workflow(yaml).expect("workflow");
     let mut job =
         JobEnvironment::new(&workflow, "build", None, &run_info(), &IndexMap::new()).expect("job");
@@ -184,7 +202,7 @@ jobs:
     steps:
       - run: |
           mkdir -p .github/actions/hello
-          printf 'name: hello\nruns:\n  using: composite\n  steps:\n    - run: echo hi\n      shell: bash\n' > .github/actions/hello/action.yml
+          printf 'name: hello\nruns:\n  using: composite\n  steps:\n    - run: echo hi\n      shell: sh\n' > .github/actions/hello/action.yml
       - continue-on-error: true
         uses: ./.github/actions/hello
       - continue-on-error: true
@@ -202,16 +220,244 @@ async fn local_actions_are_read_when_their_step_runs() {
         outcomes(&result),
         [
             (Success, Success),
-            (Failure, Success),
+            (Success, Success),
             (Failure, Success),
             (Failure, Failure),
         ]
     );
-    assert!(texts(&result, 1)[0].contains("`./.github/actions/hello` is a composite action"));
-    assert!(result.steps[1].unsupported.is_some());
+    assert_eq!(texts(&result, 1), ["Run echo hi", "", "hi"]);
+    assert_eq!(result.steps[1].unsupported, None);
     assert_eq!(result.steps[2].unsupported, None);
     assert!(texts(&result, 2)[0].contains("can't find `action.yml`"));
     assert!(texts(&result, 3)[0].contains("`docker://alpine:3` is a Docker container action"));
+}
+
+const GREET_ACTION: &str = r#"
+inputs:
+  who:
+    required: true
+  punctuation:
+    default: "!"
+outputs:
+  greeting:
+    value: ${{ steps.say.outputs.text }}
+runs:
+  using: composite
+  steps:
+    - id: say
+      shell: sh
+      run: |
+        echo "text=hello ${{ inputs.who }}${{ inputs.punctuation }}" >> "$GITHUB_OUTPUT"
+        echo "GREETED=${{ inputs.who }}" >> "$GITHUB_ENV"
+        echo "from $GITHUB_ACTION_PATH with '$OUTER_ENV'"
+    - shell: sh
+      run: echo "${{ github.action_path }} ${{ steps.say.outputs.text }} $GREETED"
+"#;
+
+const OUTER_ACTION: &str = r#"
+inputs:
+  fail:
+    default: "false"
+outputs:
+  inner:
+    value: ${{ steps.nested.outputs.greeting }}
+runs:
+  using: composite
+  steps:
+    - id: nested
+      uses: ./.github/actions/greet
+      with:
+        who: nested
+    - continue-on-error: true
+      shell: sh
+      run: exit 7
+    - shell: sh
+      run: test "${{ inputs.fail }}" != true
+    - shell: sh
+      run: echo "this only runs if the action is going well"
+    - if: failure()
+      shell: sh
+      run: echo "the action failed, cleaning up"
+"#;
+
+const SLOW_ACTION: &str = r#"
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: sleep 30
+    - if: always()
+      shell: sh
+      run: echo "not after the step timed out"
+"#;
+
+const COMPOSITE: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: greet
+        uses: ./.github/actions/greet
+        with:
+          who: juan
+        env:
+          OUTER_ENV: from-the-step
+      - run: echo "said '${{ steps.greet.outputs.greeting }}', GREETED=$GREETED"
+      - id: outer
+        uses: ./.github/actions/outer
+      - id: failing
+        continue-on-error: true
+        uses: ./.github/actions/outer
+        with:
+          fail: "true"
+      - run: echo "outer gave '${{ steps.outer.outputs.inner }}', failing was ${{ steps.failing.outcome }}/${{ steps.failing.conclusion }}"
+      - name: Too slow
+        timeout-minutes: 0.05
+        uses: ./.github/actions/slow
+"#;
+
+/// Acciones compuestas locales: entradas con `default`, salidas que salen de sus pasos,
+/// `GITHUB_ENV` que llega a los pasos de fuera, el `env` del paso que la usa, una compuesta
+/// dentro de otra, `continue-on-error` y `failure()` dentro (que mira el estado de la acción) y
+/// el `timeout-minutes` del paso que la usa cortando sus pasos.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn composite_actions_run_their_steps_in_order() {
+    let started = Instant::now();
+    let result = run_with_files(
+        TEST_IMAGE,
+        COMPOSITE,
+        "composite",
+        &[
+            (".github/actions/greet/action.yml", GREET_ACTION),
+            (".github/actions/outer/action.yml", OUTER_ACTION),
+            (".github/actions/slow/action.yml", SLOW_ACTION),
+        ],
+        CancelToken::never(),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(25));
+    use StepConclusion::{Failure, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Success, Success),
+            (Success, Success),
+            (Success, Success),
+            (Failure, Success),
+            (Success, Success),
+            (Failure, Failure),
+        ]
+    );
+    let greet = texts(&result, 0);
+    assert!(
+        greet.contains(
+            &"from /github/workspace/.github/actions/greet with 'from-the-step'".to_owned()
+        )
+    );
+    assert!(
+        greet.contains(&"/github/workspace/.github/actions/greet hello juan! juan".to_owned()),
+        "{greet:?}"
+    );
+    assert_eq!(texts(&result, 1), ["said 'hello juan!', GREETED=juan"]);
+    let failing = texts(&result, 3);
+    assert!(failing.contains(&"the action failed, cleaning up".to_owned()));
+    assert!(!failing.contains(&"this only runs if the action is going well".to_owned()));
+    assert!(texts(&result, 2).contains(&"this only runs if the action is going well".to_owned()));
+    assert_eq!(
+        texts(&result, 4),
+        ["outer gave 'hello nested!', failing was failure/success"]
+    );
+    let slow = texts(&result, 5);
+    assert!(
+        slow.iter()
+            .any(|line| line.contains("the step has timed out")),
+        "{slow:?}"
+    );
+    assert!(!slow.contains(&"not after the step timed out".to_owned()));
+    assert_eq!(result.conclusion, JobConclusion::Failure);
+}
+
+/// Una compuesta local con `actions/checkout` dentro: la acción remota se baja al llegar al
+/// paso, se copia al contenedor (que ya está en marcha) y su `post` corre al final del job como
+/// paso propio.
+#[tokio::test]
+#[ignore = "needs Docker, network access to GitHub and catthehacker/ubuntu:act-24.04"]
+async fn remote_actions_inside_a_local_composite_are_fetched_when_reached() {
+    let wrapper = r#"
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: juanmmm21/local-ci-runner
+        path: lcr
+"#;
+    let yaml = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/wrapper
+"#;
+    let result = run_with_files(
+        RUNNER_IMAGE,
+        yaml,
+        "composite-checkout",
+        &[(".github/actions/wrapper/action.yml", wrapper)],
+        CancelToken::never(),
+    )
+    .await;
+    use StepConclusion::Failure;
+    assert_eq!(outcomes(&result)[0], (Failure, Failure));
+    let wrapper = texts(&result, 0);
+    assert!(wrapper.contains(&"Input required and not supplied: token".to_owned()));
+    assert_eq!(result.steps.len(), 2);
+    assert_eq!(result.steps[1].name, "Post Run actions/checkout@v4");
+    assert_eq!(result.steps[1].phase, lcr_exec::StepPhase::Post);
+    assert!(
+        result
+            .messages
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::Runner(text) if text.contains("action `actions/checkout@v4`")))
+    );
+}
+
+/// `dtolnay/rust-toolchain`, la compuesta remota que más usan los workflows de Juan: instala
+/// rustup y el toolchain con sus propios pasos, deja `cargo` en el `PATH` de los siguientes por
+/// `GITHUB_PATH` y da sus salidas.
+#[tokio::test]
+#[ignore = "needs Docker, network access and catthehacker/ubuntu:act-24.04; downloads a Rust toolchain"]
+async fn real_rust_toolchain_composite_installs_rust() {
+    let yaml = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: |
+          echo "toolchain ${{ steps.rust.outputs.name }} key ${{ steps.rust.outputs.cachekey }}"
+          cargo --version
+          cargo fmt --version
+"#;
+    let result = run_on(RUNNER_IMAGE, yaml, "rust-toolchain", CancelToken::never()).await;
+    use StepConclusion::Success;
+    assert_eq!(
+        outcomes(&result),
+        [(Success, Success), (Success, Success)],
+        "{:?}",
+        texts(&result, 0)
+    );
+    let used = texts(&result, 1);
+    assert!(used[0].starts_with("toolchain stable key 20"), "{used:?}");
+    assert!(used.iter().any(|line| line.starts_with("cargo 1.")));
+    assert!(used.iter().any(|line| line.starts_with("rustfmt ")));
 }
 
 /// Una acción remota que no existe hace fallar el job antes de arrancar nada.
