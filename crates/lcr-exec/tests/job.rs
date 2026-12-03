@@ -3,6 +3,7 @@
 //! `cargo test -p lcr-exec --test job -- --ignored`.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -44,7 +45,9 @@ async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
     let workflow = parse_workflow(yaml).expect("workflow");
     let mut job =
         JobEnvironment::new(&workflow, "build", None, &run_info(), &IndexMap::new()).expect("job");
-    let spec = ContainerSpec::new(TEST_IMAGE, name, host_dir.clone());
+    let owner = std::fs::metadata(&host_dir).expect("metadata");
+    let mut spec = ContainerSpec::new(TEST_IMAGE, name, host_dir.clone());
+    spec.workspace_owner = Some((owner.uid(), owner.gid()));
     let mut live_entries = 0usize;
     let mut finished = 0usize;
     let result = run_job(&engine, &spec, &mut job, cancel, |event| match event {
@@ -54,6 +57,7 @@ async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
     })
     .await
     .expect("job ran");
+    // Lo que crean los pasos es de root dentro del contenedor; sin devolverlo, esto fallaría.
     std::fs::remove_dir_all(&host_dir).expect("cleanup");
     let logged: usize = result.steps.iter().map(|step| step.log.len()).sum();
     assert_eq!(live_entries, logged);
@@ -97,6 +101,7 @@ jobs:
         run: |
           echo "version=1.2.3" >> "$GITHUB_OUTPUT"
           echo "STAGE=built" >> "$GITHUB_ENV"
+          mkdir -p build && echo artifact > build/out.txt
       - id: flaky
         continue-on-error: true
         run: exit 3
