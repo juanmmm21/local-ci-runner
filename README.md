@@ -6,7 +6,7 @@ A self-hosted runner for GitHub Actions written in Rust, built around its own wo
 
 GitHub's hosted runners are convenient until the free minutes run out on private repositories. The official self-hosted runner is the obvious alternative, but it only picks up jobs whose workflow says `runs-on: self-hosted`, which means editing every workflow in every repository, and it speaks a private protocol with GitHub.
 
-local-ci-runner takes the other route: it is its own workflow engine. It parses the YAML, evaluates the `${{ }}` expression language, expands matrices and orders jobs exactly the way GitHub does, so a workflow written for `ubuntu-latest` needs no changes at all. Today the command-line tool, `lcr`, validates workflows and shows the precise plan of jobs a run would produce; running each job in a disposable Docker container and reporting it back to GitHub as a check run with its log build on this same engine.
+local-ci-runner takes the other route: it is its own workflow engine. It parses the YAML, evaluates the `${{ }}` expression language, expands matrices and orders jobs exactly the way GitHub does, so a workflow written for `ubuntu-latest` needs no changes at all. Today the command-line tool, `lcr`, validates workflows, shows the precise plan of jobs a run would produce, and runs a job's `run:` steps in a disposable Docker container on a copy of your local checkout, streaming the log as it goes. Reporting each job back to GitHub as a check run with its log builds on this same engine.
 
 ## What makes it interesting
 
@@ -28,6 +28,8 @@ A run goes through the same stages GitHub uses:
 6. **Sandbox** each job in its own disposable container, talking to the Docker daemon through its API (`bollard`), never the `docker` binary. The container is unprivileged with `no-new-privileges`, capped in CPU, memory (no extra swap) and process count, and sees only the repository checkout, mounted at `/github/workspace`; a workspace that would expose the Docker socket is refused. Removal is guaranteed: explicitly when the job ends, in the background if the job's task is dropped or cancelled, and, if the process itself dies, by a sweep on the next start that removes every `lcr`-labelled container whose owning process is gone, while leaving those of a concurrent `lcr` alone.
 7. **Run** each `run:` step inside that container the way the GitHub runner does. The script, with its expressions already evaluated, is written into the container's own `RUNNER_TEMP` (never into the checkout) and launched with the same shell templates: `bash -e` falling back to `sh -e` when no shell is set, `bash --noprofile --norc -eo pipefail` for `shell: bash`, `sh -e`, `python`, `pwsh` or a custom `command {0}` template; Windows-only shells are rejected with the field that asked for them. The environment is layered workflow → job → step, each layer seeing the previous ones through `env`, with GitHub's default variables on top (`GITHUB_*` and `RUNNER_*` cannot be overridden, `CI` can) and the event payload at `GITHUB_EVENT_PATH`. Expressions see the `github`, `runner`, `env`, `vars`, `secrets`, `inputs`, `matrix`, `strategy`, `steps` and `job` contexts. `working-directory` and `defaults.run` resolve relative to the workspace, and a missing directory fails the step with a clear message. Output streams back line by line, stdout and stderr kept apart, together with the exit code.
 8. **Talk back** through the same channels a step has on GitHub. Before each step `lcr` creates empty `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STEP_SUMMARY` and `GITHUB_STATE` files for it inside the container and reads them back afterwards, even when the step failed. They are parsed with the official runner's rules, multi-line `NAME<<DELIMITER` values included: `GITHUB_ENV` becomes a layer between the job's env and each later step's own `env` (`NODE_OPTIONS` is refused, as on GitHub), `GITHUB_OUTPUT` fills `steps.<id>.outputs`, and `GITHUB_PATH` entries go in front of the image's `PATH`, newest first. The output itself is scanned for workflow commands with the same parser GitHub uses (`::group::`, `::debug::`, `::error file=…,line=…::`, `::warning`, `::notice`, `::stop-commands::`, `::echo::`, and the deprecated `::set-output` and `::save-state` with their warning); `::add-mask::` values and secrets become `***` in every later line, group title, annotation and step summary, for the rest of the job. A malformed command file or a disabled command (`::set-env`, `::add-path`) fails the step even when the script exits with 0, exactly as on GitHub, and problem matchers, which only turn compiler output into annotations, are reported as not supported yet instead of silently ignored.
+
+9. **Drive the job** step by step with GitHub's rules. Each step's `if:` is evaluated with the implicit `success()` against the job's status so far, so `failure()`, `always()` and `cancelled()` steps run exactly when they would on GitHub; a step whose `if:`, `env` or script cannot be evaluated fails with the field that broke it, and a step `lcr` cannot run, such as an action, fails as *not supported* with the reason, never as a silent pass. `continue-on-error` keeps `steps.<id>.outcome` as `failure` while turning `conclusion` into `success`. `timeout-minutes` applies per step and per job (360 minutes by default): Docker cannot kill an `exec` from outside, so every step records its PID and, when its time is up or the run is cancelled, its whole process tree is frozen and killed through `/proc`, leaving nothing running in the background. A job that times out or is cancelled still runs its `always()` and `cancelled()` steps within a five-minute grace period, like the official runner, and ends as `timed_out` or `cancelled`. The job's `outputs` are evaluated at the end; one that fails to evaluate is dropped with a warning instead of failing the job. Before the container is removed, everything in the workspace is handed back to the user who owns it, so files that steps created as root can be deleted from the host.
 
 The design decisions behind the runner as a whole (interpreting workflows instead of wrapping the official runner, polling the REST API with conditional requests instead of exposing a webhook endpoint from a home network, and reporting through check runs signed by a GitHub App, the only kind of client allowed to write them) are recorded in [`docs/decisions/`](docs/decisions/).
 
@@ -51,8 +53,11 @@ local-ci-runner/
 │   │   ├── src/shell.rs          GitHub's shell templates for run steps (pure)
 │   │   ├── src/file_commands.rs  GITHUB_ENV, GITHUB_OUTPUT, GITHUB_PATH, summary and state (pure)
 │   │   ├── src/workflow_commands.rs  ::commands:: in the log, annotations and masking (pure)
-│   │   └── src/step.rs           runs a prepared step and collects what it left behind
+│   │   ├── src/step.rs           runs a prepared step and collects what it left behind
+│   │   └── src/job.rs            the job loop: if, continue-on-error, timeouts, cancellation, outputs
 │   └── lcr-cli/                  the `lcr` binary
+│       ├── src/checkout.rs       disposable copy of the local checkout for each job
+│       └── src/run.rs            `lcr run`: matrix combinations, live log, Ctrl+C
 ├── docs/decisions/               architecture decision records
 └── tests/fixtures/               real workflows from public repositories
 ```
@@ -60,6 +65,7 @@ local-ci-runner/
 ## Requirements and installation
 
 - Rust 1.85 or newer (edition 2024).
+- For `lcr run`: a Docker daemon the current user can reach, and `git`.
 
 ```bash
 git clone https://github.com/juanmmm21/local-ci-runner.git
@@ -106,6 +112,46 @@ stage 2
 
 Each job shows the container image it will run on. `ubuntu-latest` and `ubuntu-24.04` map to `catthehacker/ubuntu:act-24.04` and `ubuntu-22.04` to `catthehacker/ubuntu:act-22.04`: images that mirror GitHub's Ubuntu runners closely enough for the common actions at about 570 MB instead of the 19 GB of a full replica. `--image LABEL=IMAGE` (repeatable) points any label at another image, for example one pinned by digest. Labels are matched case-insensitively, as GitHub does. Jobs that ask for macOS, Windows, ARM or `self-hosted` machines are reported as unsupported with the reason, never run on something else.
 
+### Run a job locally
+
+`lcr run` runs one job of a workflow in Docker on the checkout of the current directory and streams its log. A matrix job runs every combination, one after another, each in a fresh container:
+
+```console
+$ lcr run .github/workflows/ci.yml --job build
+
+▶ build (ubuntu-latest, plain)
+  image catthehacker/ubuntu:act-24.04
+  ── Run actions/checkout@v4
+     error: not supported: jobs.build.steps[0].uses: actions (`uses:`) are not run yet
+     ✗ failure (allowed by continue-on-error)
+  ── Meta for plain
+     ▸ files
+     .git
+     .github
+     README.md
+     45c4c52 init
+     ✓ success
+  ── Run echo "::warning file=README.md,line=1::spicy build"  (skipped)
+  ── Run exit 4
+     error: process completed with exit code 4
+     ✗ failure
+  ── Run echo "status ${{ job.status }}"
+     status failure
+     ✓ success
+  ✗ failure in 0.7s
+  unsupported: step 1 `Run actions/checkout@v4`: actions (`uses:`) are not run yet
+  output version=1.0-plain
+
+▶ build (ubuntu-latest, spicy)
+  ...
+  ✓ success in 0.4s
+1 of 2 job(s) did not succeed
+```
+
+Each job works on its own copy of the checkout: a `git clone` of the current commit on the same branch (hard links when the cache directory shares a filesystem with the repository), plus every uncommitted change, staged or not, and every new file git does not ignore. Steps see the same tree a push would give them on GitHub, `.git` included, without `target/` or `node_modules/` leaking in, and nothing they do touches your working tree. `--bind` mounts the directory itself instead, which also works outside a git repository. The repository name, commit and branch come from the checkout and its `origin` remote; `--ref`, `--event` and `--input NAME=VALUE` (for `workflow_dispatch`) override them.
+
+Groups print as headings, annotations with their file and line, and `::debug::` lines only with `--debug`. Ctrl+C cancels the job the way GitHub's cancel button does: the running step is killed, `always()` and `cancelled()` steps still run, and the container is removed; a second Ctrl+C quits at once, and the next `lcr run` removes anything left behind. The exit status is non-zero if any job did not succeed, unless the job has `continue-on-error`.
+
 ## Programmatic use
 
 `lcr-workflow` works as a library on its own:
@@ -142,7 +188,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored`. Most use `alpine:3`, a few megabytes, which has no bash and so also exercises the `sh` fallback; one runs bash, `pipefail` and python steps on the real `catthehacker/ubuntu:act-24.04` image (about 570 MB on first pull).
+Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored`. They cover the job loop end to end too: conditions and `continue-on-error`, a step timeout that must leave no process alive, a job timeout and a cancellation that still run their cleanup steps, and files created by steps that the host must be able to delete afterwards. Most use `alpine:3`, a few megabytes, which has no bash and so also exercises the `sh` fallback; one runs bash, `pipefail` and python steps on the real `catthehacker/ubuntu:act-24.04` image (about 570 MB on first pull).
 
 The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: malformed input is always an error value, never a panic, and the expression parser caps nesting depth so hostile input cannot overflow the stack. CI runs the three commands above and then validates its own workflow and every fixture with `lcr check`.
 
@@ -151,6 +197,8 @@ The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: mal
 - **`unknown key` on a workflow GitHub accepts.** The parser rejects keys it does not know, as GitHub does. If GitHub has added a new key, it needs to be added to the lists at the top of `crates/lcr-workflow/src/parse.rs`; until then the error points at the exact field.
 - **An `if:` condition is always true.** Mixing text and expressions (`if: ${{ a }} && b`) produces a string, and any non-empty string is true. This matches GitHub's behaviour; write the whole condition inside one `${{ }}` or leave the braces out.
 - **`unrecognized named-value`.** Only GitHub's contexts exist (`github`, `env`, `vars`, `job`, `jobs`, `steps`, `runner`, `secrets`, `strategy`, `matrix`, `needs`, `inputs`); anything else is a typo, and GitHub rejects it too.
+- **`lcr run` refuses a job that `needs` others.** Its `needs` context would hold the results and outputs of jobs that have not run, and running it with an empty one would be pretending. Such jobs run with the scheduler.
+- **A step fails as `not supported`.** The step uses something `lcr` does not execute, such as an action (`uses:`). The job fails at that step on purpose, with the reason in the log and in the summary, rather than reporting a success it did not earn; the workflow itself never needs changing.
 - **A job shows as `expanded later`.** Its matrix reads `needs.*.outputs`, which only exist after those jobs run. This is expected.
 
 ## License
