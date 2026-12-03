@@ -235,6 +235,25 @@ impl StepPhase {
     }
 }
 
+/// Acceso del job al servicio de resultados de `lcr` (caché y artefactos, ADR 0007).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionsRuntime {
+    /// `ACTIONS_RESULTS_URL`, con la barra final.
+    pub results_url: String,
+    /// `ACTIONS_RUNTIME_TOKEN`: secreto del job, se enmascara en el log.
+    pub token: String,
+}
+
+impl ActionsRuntime {
+    /// Variables que el runner oficial pone a las acciones (no a los `run`). Sin
+    /// `ACTIONS_CACHE_SERVICE_V2`, `@actions/cache` usaría el protocolo v1, que ya no existe.
+    fn insert_into(&self, env: &mut Env) {
+        env.insert("ACTIONS_RUNTIME_TOKEN".to_owned(), self.token.clone());
+        env.insert("ACTIONS_RESULTS_URL".to_owned(), self.results_url.clone());
+        env.insert("ACTIONS_CACHE_SERVICE_V2".to_owned(), "True".to_owned());
+    }
+}
+
 /// El `node` de la imagen del job, con el que corren las acciones de JavaScript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRuntime {
@@ -372,6 +391,8 @@ pub struct JobEnvironment {
     /// `env` del paso que usa la compuesta (y de los que envuelven a ése): pisa a `GITHUB_ENV`
     /// y lo pisa el `env` de cada paso de dentro.
     scope_env: Env,
+    /// Servicio de resultados del job, si lo hay.
+    runtime: Option<ActionsRuntime>,
 }
 
 impl JobEnvironment {
@@ -472,6 +493,7 @@ impl JobEnvironment {
             nested_actions: IndexMap::new(),
             composite: None,
             scope_env: Env::new(),
+            runtime: None,
         })
     }
 
@@ -630,6 +652,7 @@ impl JobEnvironment {
                 outputs: manifest.outputs.clone(),
             }),
             scope_env,
+            runtime: self.runtime.clone(),
         };
         Ok(CompositeStep {
             name,
@@ -688,6 +711,17 @@ impl JobEnvironment {
     /// El `node` de la imagen, buscado al arrancar el contenedor.
     pub fn set_node(&mut self, node: Option<NodeRuntime>) {
         self.node = node;
+    }
+
+    /// Da al job acceso al servicio de resultados: sus acciones ven `ACTIONS_RUNTIME_TOKEN`,
+    /// `ACTIONS_RESULTS_URL` y `ACTIONS_CACHE_SERVICE_V2`. Sin él, la caché y los artefactos no
+    /// tienen dónde guardar y las acciones lo dicen.
+    pub fn set_actions_runtime(&mut self, runtime: Option<ActionsRuntime>) {
+        self.runtime = runtime;
+    }
+
+    pub fn actions_runtime(&self) -> Option<&ActionsRuntime> {
+        self.runtime.as_ref()
     }
 
     /// Si algún paso usa una acción de JavaScript ya cargada (las locales se cargan más tarde,
@@ -957,6 +991,9 @@ impl JobEnvironment {
             process_env.insert("GITHUB_ACTION_PATH".to_owned(), container_dir.clone());
             process_env.insert("GITHUB_ACTION_REPOSITORY".to_owned(), repository);
             process_env.insert("GITHUB_ACTION_REF".to_owned(), git_ref);
+            if let Some(runtime) = &self.runtime {
+                runtime.insert_into(&mut process_env);
+            }
             return Ok(PreparedStep {
                 index,
                 phase,
@@ -1044,6 +1081,9 @@ impl JobEnvironment {
             process_env.insert("GITHUB_ACTION_REPOSITORY".to_owned(), repository);
             process_env.insert("GITHUB_ACTION_REF".to_owned(), git_ref);
             process_env.insert("HOME".to_owned(), ACTION_HOME_DIR.to_owned());
+            if let Some(runtime) = &self.runtime {
+                runtime.insert_into(&mut process_env);
+            }
             return Ok(PreparedStep {
                 index,
                 phase,
@@ -2373,6 +2413,41 @@ runs:
                  'old input', 'ref']"
             ]
         );
+    }
+
+    #[test]
+    fn only_action_steps_see_the_results_service() {
+        let runtime = ActionsRuntime {
+            results_url: "http://172.17.0.1:4000/".to_owned(),
+            token: "header.payload.signature".to_owned(),
+        };
+        let mut env = job_env(NODE_WORKFLOW, "build");
+        env.set_node(Some(node("24.23.0")));
+        env.set_action(
+            1,
+            Ok(node_action("actions/checkout@v4", Some(SHA), CHECKOUT)),
+        );
+        let without = prepare(&env, 1);
+        assert!(!without.env.contains_key("ACTIONS_RUNTIME_TOKEN"));
+        assert!(!without.env.contains_key("ACTIONS_RESULTS_URL"));
+
+        env.set_actions_runtime(Some(runtime.clone()));
+        let action = prepare(&env, 1);
+        assert_eq!(action.env["ACTIONS_RUNTIME_TOKEN"], runtime.token);
+        assert_eq!(action.env["ACTIONS_RESULTS_URL"], runtime.results_url);
+        assert_eq!(action.env["ACTIONS_CACHE_SERVICE_V2"], "True");
+        assert!(!action.env.contains_key("ACTIONS_CACHE_URL"));
+        // Como en el runner oficial, un `run` no recibe el token.
+        let run = prepare(&env, 0);
+        assert!(!run.env.contains_key("ACTIONS_RUNTIME_TOKEN"));
+
+        let mut docker = docker_env();
+        docker.set_actions_runtime(Some(runtime.clone()));
+        for index in [1, 2] {
+            let step = prepare(&docker, index);
+            assert_eq!(step.env["ACTIONS_RUNTIME_TOKEN"], runtime.token);
+            assert_eq!(step.env["ACTIONS_RESULTS_URL"], runtime.results_url);
+        }
     }
 
     #[test]

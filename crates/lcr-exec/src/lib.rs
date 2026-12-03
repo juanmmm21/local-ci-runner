@@ -25,7 +25,7 @@ pub use container::{
     JobContainer, OutputLine, OutputStream, ReadOnlyMount, ResourceLimits, WORKSPACE_DIR,
 };
 pub use context::{
-    DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep, RunInfo,
+    ActionsRuntime, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep, RunInfo,
     StepConclusion, StepError, StepPhase, StepRecord, StepScript, StepsState,
 };
 pub use docker_action::{ACTION_HOME_DIR, DockerRun, DockerStepImage, split_args};

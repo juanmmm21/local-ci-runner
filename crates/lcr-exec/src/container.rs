@@ -6,6 +6,7 @@
 //! tiene que quedarse vivo sin hacer nada.
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,6 +67,8 @@ pub enum ExecError {
     ReadFile { path: String, reason: String },
     #[error("docker did not report the exit code of `{0}`")]
     MissingExitCode(String),
+    #[error("the Docker `bridge` network has no IPv4 gateway: {0}")]
+    NoBridgeGateway(String),
     #[error("docker could not {action}: {source}")]
     Docker {
         action: String,
@@ -377,6 +380,37 @@ impl Engine {
         let docker = Docker::connect_with_defaults().map_err(ExecError::Connect)?;
         docker.ping().await.map_err(ExecError::Connect)?;
         Ok(Self { docker })
+    }
+
+    /// IPv4 de la pasarela de la red `bridge` (la de `docker0`), donde está el PC visto desde los
+    /// contenedores de los jobs: ahí escucha el servicio de resultados (ADR 0007) sin abrir nada
+    /// a la red de casa.
+    pub async fn bridge_gateway(&self) -> Result<Ipv4Addr, ExecError> {
+        let network = self
+            .docker
+            .inspect_network(
+                "bridge",
+                None::<bollard::query_parameters::InspectNetworkOptions>,
+            )
+            .await
+            .map_err(|error| ExecError::docker("inspect the `bridge` network", error))?;
+        let gateways: Vec<String> = network
+            .ipam
+            .and_then(|ipam| ipam.config)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|config| config.gateway)
+            .collect();
+        gateways
+            .iter()
+            .find_map(|gateway| gateway.parse::<Ipv4Addr>().ok())
+            .ok_or_else(|| {
+                ExecError::NoBridgeGateway(if gateways.is_empty() {
+                    "none configured".to_owned()
+                } else {
+                    gateways.join(", ")
+                })
+            })
     }
 
     /// Descarga la imagen solo si no está ya en el PC.

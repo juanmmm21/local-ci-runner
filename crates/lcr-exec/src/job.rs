@@ -531,7 +531,10 @@ async fn drive(
         deadline: Instant::now() + timeout,
         stop: Stop::Running,
         status: JobStatus::Success,
-        masker: Masker::default(),
+        masker: match job.actions_runtime() {
+            Some(runtime) => Masker::new([runtime.token.as_str()]),
+            None => Masker::default(),
+        },
         results: Vec::with_capacity(step_count),
         messages: Vec::new(),
         posts: Vec::new(),
