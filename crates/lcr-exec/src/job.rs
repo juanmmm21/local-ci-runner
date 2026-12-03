@@ -14,10 +14,13 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::actions::{ActionStore, Resolution, ResolvedAction, short_sha};
-use crate::container::{ContainerSpec, Engine, ExecError, JobContainer};
-use crate::context::{JobEnvironment, StepConclusion, StepError, StepRecord, StepsState};
+use crate::container::{ContainerSpec, Engine, ExecError, ExecRequest, JobContainer, OutputStream};
+use crate::context::{
+    JobEnvironment, NodeRuntime, StepConclusion, StepError, StepPhase, StepRecord, StepsState,
+};
 use crate::step::{StepRun, kill_step, prepare_job_files, run_step};
 use crate::workflow_commands::{Annotation, AnnotationLevel, LogEntry, Masker};
+use lcr_workflow::Env;
 
 /// Lo que tienen los pasos con `always()` o `cancelled()` para terminar cuando el job se
 /// cancela o se le acaba el tiempo; el mismo margen que da el runner oficial.
@@ -60,6 +63,8 @@ impl JobConclusion {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepResult {
     pub index: usize,
+    /// `pre` y `post` de una acción de JavaScript salen como pasos aparte, igual que en GitHub.
+    pub phase: StepPhase,
     pub name: String,
     /// Resultado real, antes de `continue-on-error`.
     pub outcome: StepConclusion,
@@ -213,7 +218,13 @@ pub async fn run_job(
             messages: setup_messages,
         });
     }
-    let container = engine.start(spec).await?;
+    // El código de las acciones remotas se ve de solo lectura: una acción no puede tocar la
+    // caché que comparten todos los jobs.
+    let mut spec_with_actions = spec.clone();
+    spec_with_actions
+        .read_only_mounts
+        .extend(job.action_mounts());
+    let container = engine.start(&spec_with_actions).await?;
     let local = LocalActions {
         store: actions,
         workspace: &spec.workspace,
@@ -352,166 +363,77 @@ enum Stop {
     },
 }
 
+/// Lo que va cambiando mientras corre un job.
+struct Driver<'a> {
+    container: &'a JobContainer,
+    local: LocalActions<'a>,
+    timeout: Duration,
+    cancel: CancelToken,
+    deadline: Instant,
+    stop: Stop,
+    status: JobStatus,
+    steps_state: StepsState,
+    masker: Masker,
+    results: Vec<StepResult>,
+    messages: Vec<LogEntry>,
+    /// Lo guardado con `save-state`/`GITHUB_STATE` por cada paso, para sus fases siguientes.
+    states: IndexMap<usize, Env>,
+    /// Pasos cuya parte principal llegó a lanzarse y que tienen `post`, en orden.
+    posts: Vec<usize>,
+}
+
 async fn drive(
     container: &JobContainer,
     job: &mut JobEnvironment,
     timeout: Duration,
-    mut cancel: CancelToken,
+    cancel: CancelToken,
     local: LocalActions<'_>,
     on_event: &mut impl FnMut(JobEvent<'_>),
 ) -> Result<JobResult, JobError> {
     prepare_job_files(container, job.run()).await?;
     job.set_image_path(container.default_path().await?);
-
-    let mut deadline = Instant::now() + timeout;
-    let mut stop = Stop::Running;
-    let mut status = JobStatus::Success;
-    let mut steps_state = StepsState::default();
-    let mut masker = Masker::default();
-    let mut results: Vec<StepResult> = Vec::with_capacity(job.steps().len());
-    let mut messages = Vec::new();
-
-    for index in 0..job.steps().len() {
-        // Lo que haya pasado entre pasos: cancelación o tiempo agotado.
-        if stop == Stop::Running {
-            if cancel.is_cancelled() {
-                stop = Stop::Cancelling { timed_out: false };
-                status = JobStatus::Cancelled;
-                deadline = deadline.min(Instant::now() + CANCEL_GRACE);
-                job_message(
-                    &mut messages,
-                    on_event,
-                    AnnotationLevel::Error,
-                    "the job was cancelled".to_owned(),
-                );
-            } else if Instant::now() >= deadline {
-                stop = Stop::Cancelling { timed_out: true };
-                status = JobStatus::Cancelled;
-                deadline = Instant::now() + CANCEL_GRACE;
-                job_message(
-                    &mut messages,
-                    on_event,
-                    AnnotationLevel::Error,
-                    timeout_message(timeout),
-                );
-            }
-        } else if let Stop::Cancelling { timed_out } = stop {
-            if Instant::now() >= deadline {
-                stop = Stop::Halted { timed_out };
-            }
-        }
-
-        let step = &job.steps()[index];
-        let id = step.id.clone();
-        let mut result = StepResult {
-            index,
-            name: step.display_name(),
-            outcome: StepConclusion::Skipped,
-            conclusion: StepConclusion::Skipped,
-            exit_code: None,
-            log: Vec::new(),
-            summary: None,
-            unsupported: None,
-        };
-        let mut outputs = IndexMap::new();
-
-        if let Stop::Halted { .. } = stop {
-            result.log.push(LogEntry::Runner(
-                "not run: the job ran out of time to finish after being stopped".to_owned(),
-            ));
-        } else {
-            match job.step_condition(index, &steps_state, status) {
-                Ok(false) => {}
-                Ok(true) => {
-                    if let StepAction::Uses {
-                        reference: reference @ ActionRef::Local(_),
-                        ..
-                    } = &job.steps()[index].action
-                    {
-                        let reference = reference.clone();
-                        let action = local
-                            .store
-                            .resolve(&reference, local.workspace)
-                            .await
-                            .map(|(action, _)| action)
-                            .map_err(|error| error.to_string());
-                        job.set_action(index, action);
-                    }
-                    let interrupted = run_one(
-                        container,
-                        job,
-                        index,
-                        &steps_state,
-                        status,
-                        StepLimits {
-                            job_deadline: deadline,
-                            cancel: (stop == Stop::Running).then_some(&mut cancel),
-                        },
-                        &mut masker,
-                        &mut result,
-                        &mut outputs,
-                        on_event,
-                    )
-                    .await?;
-                    match interrupted {
-                        None | Some(Interrupted::StepTimeout(_)) => {}
-                        Some(Interrupted::Cancelled) => {
-                            stop = Stop::Cancelling { timed_out: false };
-                            deadline = deadline.min(Instant::now() + CANCEL_GRACE);
-                            job_message(
-                                &mut messages,
-                                on_event,
-                                AnnotationLevel::Error,
-                                "the job was cancelled".to_owned(),
-                            );
-                        }
-                        Some(Interrupted::JobDeadline) => match stop {
-                            Stop::Running => {
-                                stop = Stop::Cancelling { timed_out: true };
-                                deadline = Instant::now() + CANCEL_GRACE;
-                                job_message(
-                                    &mut messages,
-                                    on_event,
-                                    AnnotationLevel::Error,
-                                    timeout_message(timeout),
-                                );
-                            }
-                            Stop::Cancelling { timed_out } | Stop::Halted { timed_out } => {
-                                stop = Stop::Halted { timed_out };
-                            }
-                        },
-                    }
-                }
-                Err(error) => {
-                    on_event(JobEvent::StepStarted {
-                        index,
-                        name: &result.name,
-                    });
-                    fail_step(&mut result, &error.to_string(), index, on_event);
-                }
-            }
-        }
-
-        if result.conclusion == StepConclusion::Failure && status == JobStatus::Success {
-            status = JobStatus::Failure;
-        }
-        if result.outcome == StepConclusion::Cancelled {
-            status = JobStatus::Cancelled;
-        }
-        if let Some(id) = id {
-            steps_state.record(
-                id,
-                StepRecord {
-                    outcome: result.outcome,
-                    conclusion: result.conclusion,
-                    outputs,
-                },
-            );
-        }
-        on_event(JobEvent::StepFinished(&result));
-        results.push(result);
+    if job.needs_node() {
+        job.set_node(find_node(container).await?);
     }
 
+    let step_count = job.steps().len();
+    let mut driver = Driver {
+        container,
+        local,
+        timeout,
+        cancel,
+        deadline: Instant::now() + timeout,
+        stop: Stop::Running,
+        status: JobStatus::Success,
+        steps_state: StepsState::default(),
+        masker: Masker::default(),
+        results: Vec::with_capacity(step_count),
+        messages: Vec::new(),
+        states: IndexMap::new(),
+        posts: Vec::new(),
+    };
+    // Como en GitHub: primero todos los `pre`, luego los pasos y al final los `post` de los
+    // pasos que llegaron a correr, en orden inverso.
+    for index in 0..step_count {
+        if job.has_phase(index, StepPhase::Pre) {
+            driver.unit(job, index, StepPhase::Pre, on_event).await?;
+        }
+    }
+    for index in 0..step_count {
+        driver.unit(job, index, StepPhase::Main, on_event).await?;
+    }
+    while let Some(index) = driver.posts.pop() {
+        driver.unit(job, index, StepPhase::Post, on_event).await?;
+    }
+
+    let Driver {
+        stop,
+        status,
+        steps_state,
+        results,
+        mut messages,
+        ..
+    } = driver;
     let (outputs, errors) = job.job_outputs(&steps_state, status);
     for error in errors {
         job_message(
@@ -538,6 +460,226 @@ async fn drive(
     })
 }
 
+impl Driver<'_> {
+    /// Lo que haya pasado desde el paso anterior: cancelación o tiempo agotado.
+    fn check_stop(&mut self, on_event: &mut impl FnMut(JobEvent<'_>)) {
+        match self.stop {
+            Stop::Running => {
+                if self.cancel.is_cancelled() {
+                    self.stop = Stop::Cancelling { timed_out: false };
+                    self.status = JobStatus::Cancelled;
+                    self.deadline = self.deadline.min(Instant::now() + CANCEL_GRACE);
+                    job_message(
+                        &mut self.messages,
+                        on_event,
+                        AnnotationLevel::Error,
+                        "the job was cancelled".to_owned(),
+                    );
+                } else if Instant::now() >= self.deadline {
+                    self.stop = Stop::Cancelling { timed_out: true };
+                    self.status = JobStatus::Cancelled;
+                    self.deadline = Instant::now() + CANCEL_GRACE;
+                    job_message(
+                        &mut self.messages,
+                        on_event,
+                        AnnotationLevel::Error,
+                        timeout_message(self.timeout),
+                    );
+                }
+            }
+            Stop::Cancelling { timed_out } => {
+                if Instant::now() >= self.deadline {
+                    self.stop = Stop::Halted { timed_out };
+                }
+            }
+            Stop::Halted { .. } => {}
+        }
+    }
+
+    /// Una fase de un paso: decide si corre, la lanza y apunta su resultado.
+    async fn unit(
+        &mut self,
+        job: &mut JobEnvironment,
+        index: usize,
+        phase: StepPhase,
+        on_event: &mut impl FnMut(JobEvent<'_>),
+    ) -> Result<(), JobError> {
+        self.check_stop(on_event);
+        let step = &job.steps()[index];
+        let id = step.id.clone();
+        let mut result = StepResult {
+            index,
+            phase,
+            name: phase.step_name(&step.display_name()),
+            outcome: StepConclusion::Skipped,
+            conclusion: StepConclusion::Skipped,
+            exit_code: None,
+            log: Vec::new(),
+            summary: None,
+            unsupported: None,
+        };
+        let mut outputs = IndexMap::new();
+
+        if let Stop::Halted { .. } = self.stop {
+            result.log.push(LogEntry::Runner(
+                "not run: the job ran out of time to finish after being stopped".to_owned(),
+            ));
+        } else {
+            match job.phase_condition(index, phase, &self.steps_state, self.status) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if phase == StepPhase::Main
+                        && let StepAction::Uses {
+                            reference: reference @ ActionRef::Local(_),
+                            ..
+                        } = &job.steps()[index].action
+                    {
+                        let reference = reference.clone();
+                        let action = self
+                            .local
+                            .store
+                            .resolve(&reference, self.local.workspace)
+                            .await
+                            .map(|(action, _)| action)
+                            .map_err(|error| error.to_string());
+                        job.set_action(index, action);
+                    }
+                    let state = self.states.entry(index).or_default();
+                    let ran = run_one(
+                        self.container,
+                        job,
+                        index,
+                        phase,
+                        &self.steps_state,
+                        self.status,
+                        StepLimits {
+                            job_deadline: self.deadline,
+                            cancel: (self.stop == Stop::Running).then_some(&mut self.cancel),
+                        },
+                        &mut self.masker,
+                        state,
+                        &mut result,
+                        &mut outputs,
+                        on_event,
+                    )
+                    .await?;
+                    if ran.started
+                        && phase == StepPhase::Main
+                        && job.has_phase(index, StepPhase::Post)
+                    {
+                        self.posts.push(index);
+                    }
+                    self.interrupted(ran.interrupted, on_event);
+                }
+                Err(error) => {
+                    on_event(JobEvent::StepStarted {
+                        index,
+                        name: &result.name,
+                    });
+                    fail_step(&mut result, &error.to_string(), index, on_event);
+                }
+            }
+        }
+
+        if result.conclusion == StepConclusion::Failure && self.status == JobStatus::Success {
+            self.status = JobStatus::Failure;
+        }
+        if result.outcome == StepConclusion::Cancelled {
+            self.status = JobStatus::Cancelled;
+        }
+        // Solo la parte principal cuenta en el contexto `steps`: GitHub no expone `pre` ni
+        // `post` ahí.
+        if phase == StepPhase::Main
+            && let Some(id) = id
+        {
+            self.steps_state.record(
+                id,
+                StepRecord {
+                    outcome: result.outcome,
+                    conclusion: result.conclusion,
+                    outputs,
+                },
+            );
+        }
+        on_event(JobEvent::StepFinished(&result));
+        self.results.push(result);
+        Ok(())
+    }
+
+    fn interrupted(
+        &mut self,
+        interrupted: Option<Interrupted>,
+        on_event: &mut impl FnMut(JobEvent<'_>),
+    ) {
+        match interrupted {
+            None | Some(Interrupted::StepTimeout(_)) => {}
+            Some(Interrupted::Cancelled) => {
+                self.stop = Stop::Cancelling { timed_out: false };
+                self.deadline = self.deadline.min(Instant::now() + CANCEL_GRACE);
+                job_message(
+                    &mut self.messages,
+                    on_event,
+                    AnnotationLevel::Error,
+                    "the job was cancelled".to_owned(),
+                );
+            }
+            Some(Interrupted::JobDeadline) => match self.stop {
+                Stop::Running => {
+                    self.stop = Stop::Cancelling { timed_out: true };
+                    self.deadline = Instant::now() + CANCEL_GRACE;
+                    job_message(
+                        &mut self.messages,
+                        on_event,
+                        AnnotationLevel::Error,
+                        timeout_message(self.timeout),
+                    );
+                }
+                Stop::Cancelling { timed_out } | Stop::Halted { timed_out } => {
+                    self.stop = Stop::Halted { timed_out };
+                }
+            },
+        }
+    }
+}
+
+/// Busca el `node` de la imagen. `None` si no tiene: entonces las acciones de JavaScript se
+/// informan como no soportadas al llegar a su paso.
+async fn find_node(container: &JobContainer) -> Result<Option<NodeRuntime>, ExecError> {
+    let argv = [
+        "sh".to_owned(),
+        "-c".to_owned(),
+        r#"node=$(command -v node) && echo "$node" && "$node" --version"#.to_owned(),
+    ];
+    let mut output = String::new();
+    let code = container
+        .exec(
+            &ExecRequest {
+                argv: &argv,
+                env: &[],
+                working_dir: "/",
+            },
+            |line| {
+                if line.stream == OutputStream::Stdout {
+                    output.push_str(&line.text);
+                    output.push('\n');
+                }
+            },
+        )
+        .await?;
+    Ok(if code == 0 {
+        NodeRuntime::parse(&output)
+    } else {
+        None
+    })
+}
+
+/// Cómo acabó el lanzamiento de una fase.
+struct Ran {
+    /// Si llegó a lanzarse (no se quedó en un error al prepararla).
+    started: bool,
+    interrupted: Option<Interrupted>,
+}
+
 struct StepLimits<'a> {
     job_deadline: Instant,
     /// `None` cuando el job ya está cancelándose: entonces solo manda el plazo.
@@ -551,15 +693,21 @@ async fn run_one(
     container: &JobContainer,
     job: &mut JobEnvironment,
     index: usize,
+    phase: StepPhase,
     steps_state: &StepsState,
     status: JobStatus,
     limits: StepLimits<'_>,
     masker: &mut Masker,
+    state: &mut Env,
     result: &mut StepResult,
     outputs: &mut IndexMap<String, String>,
     on_event: &mut impl FnMut(JobEvent<'_>),
-) -> Result<Option<Interrupted>, JobError> {
-    let prepared = job.prepare_step(index, steps_state, status);
+) -> Result<Ran, JobError> {
+    let not_started = Ran {
+        started: false,
+        interrupted: None,
+    };
+    let prepared = job.prepare(index, phase, steps_state, status, state);
     if let Ok(prepared) = &prepared {
         result.name.clone_from(&prepared.name);
     }
@@ -585,11 +733,11 @@ async fn run_one(
                 if matches!(flag, Ok(true)) {
                     result.conclusion = StepConclusion::Success;
                 }
-                return Ok(None);
+                return Ok(not_started);
             }
             (Ok(_), Err(error), _) | (Ok(_), Ok(_), Err(error)) => {
                 fail_step(result, &error.to_string(), index, on_event);
-                return Ok(None);
+                return Ok(not_started);
             }
         };
 
@@ -648,13 +796,19 @@ async fn run_one(
             }
             job.apply_file_commands(&run.commands);
             outputs.clone_from(&run.commands.outputs);
+            for (key, value) in &run.commands.state {
+                state.insert(key.clone(), value.clone());
+            }
             result.summary = run.commands.summary;
-            Ok(None)
+            Ok(Ran {
+                started: true,
+                interrupted: None,
+            })
         }
         Err(interrupted) => {
             // Un paso cortado no deja `GITHUB_ENV` ni salidas: no se sabe si llegó a escribirlas
             // enteras.
-            kill_step(container, index).await?;
+            kill_step(container, prepared.slot).await?;
             match &interrupted {
                 Interrupted::StepTimeout(timeout) => {
                     runner_annotation(
@@ -683,7 +837,10 @@ async fn run_one(
                     result.conclusion = StepConclusion::Cancelled;
                 }
             }
-            Ok(Some(interrupted))
+            Ok(Ran {
+                started: true,
+                interrupted: Some(interrupted),
+            })
         }
     }
 }
