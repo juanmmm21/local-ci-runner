@@ -2,12 +2,14 @@
 //!
 //! Traduce las etiquetas de `runs-on` a imágenes (ADR 0002), gestiona el ciclo de vida del
 //! contenedor de cada job y ejecuta dentro sus pasos `run` con el shell, el entorno y los
-//! contextos que les daría GitHub.
+//! contextos que les daría GitHub, con el bucle del job (`if:`, `continue-on-error`,
+//! `timeout-minutes`, cancelación y `outputs`).
 
 pub mod container;
 pub mod context;
 pub mod file_commands;
 pub mod image;
+pub mod job;
 pub mod shell;
 pub mod step;
 pub mod workflow_commands;
@@ -17,13 +19,17 @@ pub use container::{
     OutputLine, OutputStream, ResourceLimits, WORKSPACE_DIR,
 };
 pub use context::{
-    JobEnvironment, MatrixPosition, PreparedStep, RunInfo, StepConclusion, StepError, StepRecord,
-    StepsState,
+    DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, PreparedStep, RunInfo, StepConclusion,
+    StepError, StepRecord, StepsState,
 };
 pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};
+pub use job::{
+    CANCEL_GRACE, CancelHandle, CancelToken, JobConclusion, JobError, JobEvent, JobResult,
+    StepResult, run_job,
+};
 pub use shell::{ShellCommand, ShellError};
-pub use step::{FILE_COMMANDS_READ_LIMIT, StepRun, prepare_job_files, run_step};
+pub use step::{FILE_COMMANDS_READ_LIMIT, StepRun, kill_step, prepare_job_files, run_step};
 pub use workflow_commands::{
     Annotation, AnnotationLevel, CommandProcessor, LogEntry, MASK, Masker,
 };
