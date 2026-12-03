@@ -168,6 +168,9 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             },
             None => None,
         };
+        // El workspace es el checkout local: un `actions/checkout` del mismo repo no se corre
+        // (ADR 0008), porque bajaría lo que ya está y sin token ni siquiera podría.
+        environment.set_local_checkout(true);
         environment.set_actions_runtime(access.as_ref().map(|access| ActionsRuntime {
             results_url: access.results_url().to_owned(),
             token: access.token().to_owned(),
