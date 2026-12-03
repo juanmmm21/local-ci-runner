@@ -1,0 +1,273 @@
+//! El bucle del job contra Docker de verdad: `if:`, `continue-on-error`, `timeout-minutes` de
+//! paso y de job, cancelación y `outputs`. Se lanzan a propósito:
+//! `cargo test -p lcr-exec --test job -- --ignored`.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use indexmap::IndexMap;
+use lcr_exec::{
+    CancelHandle, CancelToken, ContainerSpec, Engine, JobConclusion, JobEnvironment, JobEvent,
+    JobResult, LogEntry, RunInfo, StepConclusion, run_job,
+};
+use lcr_workflow::parse_workflow;
+use serde_json::json;
+
+const TEST_IMAGE: &str = "alpine:3";
+
+fn run_info() -> RunInfo {
+    RunInfo {
+        repository: "juanmmm21/local-ci-runner".to_owned(),
+        sha: "abc123".to_owned(),
+        git_ref: "refs/heads/main".to_owned(),
+        event_name: "push".to_owned(),
+        event: json!({}),
+        actor: "juanmmm21".to_owned(),
+        workflow: "Job".to_owned(),
+        run_id: 1,
+        run_number: 1,
+        run_attempt: 1,
+        head_ref: None,
+        base_ref: None,
+        server_url: "https://github.com".to_owned(),
+    }
+}
+
+/// Ejecuta el job `build` del workflow y comprueba que el log en directo coincide con el final.
+async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
+    let engine = Engine::connect().await.expect("docker");
+    engine.ensure_image(TEST_IMAGE).await.expect("image");
+    let host_dir: PathBuf =
+        std::env::temp_dir().join(format!("lcr-test-job-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&host_dir).expect("workspace");
+    let workflow = parse_workflow(yaml).expect("workflow");
+    let mut job =
+        JobEnvironment::new(&workflow, "build", None, &run_info(), &IndexMap::new()).expect("job");
+    let spec = ContainerSpec::new(TEST_IMAGE, name, host_dir.clone());
+    let mut live_entries = 0usize;
+    let mut finished = 0usize;
+    let result = run_job(&engine, &spec, &mut job, cancel, |event| match event {
+        JobEvent::StepLog { .. } => live_entries += 1,
+        JobEvent::StepFinished(_) => finished += 1,
+        JobEvent::StepStarted { .. } | JobEvent::JobLog(_) => {}
+    })
+    .await
+    .expect("job ran");
+    std::fs::remove_dir_all(&host_dir).expect("cleanup");
+    let logged: usize = result.steps.iter().map(|step| step.log.len()).sum();
+    assert_eq!(live_entries, logged);
+    assert_eq!(finished, result.steps.len());
+    result
+}
+
+fn texts(result: &JobResult, index: usize) -> Vec<String> {
+    result.steps[index]
+        .log
+        .iter()
+        .map(|entry| match entry {
+            LogEntry::Output(line) => line.text.clone(),
+            LogEntry::Annotation(annotation) => annotation.message.clone(),
+            LogEntry::Runner(text) | LogEntry::Debug(text) | LogEntry::GroupStart(text) => {
+                text.clone()
+            }
+            LogEntry::GroupEnd => String::new(),
+        })
+        .collect()
+}
+
+fn outcomes(result: &JobResult) -> Vec<(StepConclusion, StepConclusion)> {
+    result
+        .steps
+        .iter()
+        .map(|step| (step.outcome, step.conclusion))
+        .collect()
+}
+
+const CONDITIONS: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tolerated: ${{ steps.flaky.outcome }}/${{ steps.flaky.conclusion }}
+    steps:
+      - id: meta
+        run: |
+          echo "version=1.2.3" >> "$GITHUB_OUTPUT"
+          echo "STAGE=built" >> "$GITHUB_ENV"
+      - id: flaky
+        continue-on-error: true
+        run: exit 3
+      - if: failure()
+        run: echo "not while everything counts as success"
+      - name: Use ${{ steps.meta.outputs.version }}
+        run: |
+          echo "stage $STAGE"
+          exit 1
+      - if: success()
+        run: echo "skipped after a failure"
+      - if: always()
+        run: echo "cleanup with $STAGE"
+      - if: always()
+        uses: actions/checkout@v4
+      - if: failure() && steps.flaky.outcome == 'failure'
+        run: echo "failure seen"
+"#;
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn conditions_continue_on_error_and_outputs() {
+    let result = run(CONDITIONS, "conditions", CancelToken::never()).await;
+    use StepConclusion::{Failure, Skipped, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Success, Success),
+            (Failure, Success),
+            (Skipped, Skipped),
+            (Failure, Failure),
+            (Skipped, Skipped),
+            (Success, Success),
+            (Failure, Failure),
+            (Success, Success),
+        ]
+    );
+    assert_eq!(result.conclusion, JobConclusion::Failure);
+    assert_eq!(result.steps[1].exit_code, Some(3));
+    assert_eq!(result.steps[3].name, "Use 1.2.3");
+    assert_eq!(
+        texts(&result, 3),
+        ["stage built", "process completed with exit code 1"]
+    );
+    assert_eq!(texts(&result, 5), ["cleanup with built"]);
+    assert_eq!(result.outputs["version"], "1.2.3");
+    assert_eq!(result.outputs["tolerated"], "failure/success");
+    let unsupported: Vec<_> = result.unsupported().map(|(step, _)| step.index).collect();
+    assert_eq!(unsupported, [6]);
+    assert!(texts(&result, 6)[0].starts_with("not supported: jobs.build.steps[6].uses"));
+}
+
+const STEP_TIMEOUT: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - timeout-minutes: 0.05
+        run: |
+          echo started
+          sleep 31 &
+          sleep 32
+      - if: always()
+        run: |
+          if ps -o args | grep -q '^sleep 3[12]'; then echo "still alive"; exit 1; fi
+          echo "all gone"
+"#;
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn step_timeout_kills_the_whole_process_tree() {
+    let started = Instant::now();
+    let result = run(STEP_TIMEOUT, "step-timeout", CancelToken::never()).await;
+    assert!(started.elapsed() < Duration::from_secs(25));
+    use StepConclusion::{Failure, Success};
+    assert_eq!(outcomes(&result), [(Failure, Failure), (Success, Success)]);
+    assert_eq!(
+        texts(&result, 0),
+        ["started", "the step has timed out after 0.05 minutes"]
+    );
+    assert_eq!(texts(&result, 1), ["all gone"]);
+    assert_eq!(result.conclusion, JobConclusion::Failure);
+}
+
+const JOB_TIMEOUT: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 0.05
+    steps:
+      - run: sleep 60
+      - run: echo "never"
+      - if: always()
+        run: echo "post ${{ job.status }}"
+"#;
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn job_timeout_cancels_and_still_runs_always_steps() {
+    let started = Instant::now();
+    let result = run(JOB_TIMEOUT, "job-timeout", CancelToken::never()).await;
+    assert!(started.elapsed() < Duration::from_secs(25));
+    use StepConclusion::{Cancelled, Skipped, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Cancelled, Cancelled),
+            (Skipped, Skipped),
+            (Success, Success)
+        ]
+    );
+    assert_eq!(texts(&result, 2), ["post cancelled"]);
+    assert_eq!(result.conclusion, JobConclusion::TimedOut);
+    assert!(result.annotations().any(|annotation| {
+        annotation.message == "the job has exceeded its maximum execution time of 0.05 minutes"
+    }));
+}
+
+const CANCELLED: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 60
+      - run: echo "never"
+      - if: cancelled()
+        run: echo "cleanup after cancel"
+"#;
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn cancellation_stops_the_running_step() {
+    let (handle, token) = CancelHandle::new();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        handle.cancel();
+        handle
+    });
+    let started = Instant::now();
+    let result = run(CANCELLED, "cancelled", token).await;
+    drop(canceller.await.expect("canceller"));
+    assert!(started.elapsed() < Duration::from_secs(25));
+    use StepConclusion::{Cancelled, Skipped, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Cancelled, Cancelled),
+            (Skipped, Skipped),
+            (Success, Success)
+        ]
+    );
+    assert_eq!(texts(&result, 2), ["cleanup after cancel"]);
+    assert_eq!(result.conclusion, JobConclusion::Cancelled);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn job_if_false_skips_without_a_container() {
+    let yaml = r#"
+on: push
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo never
+"#;
+    let result = run(yaml, "skipped", CancelToken::never()).await;
+    assert_eq!(result.conclusion, JobConclusion::Skipped);
+    assert!(result.steps.is_empty());
+}
