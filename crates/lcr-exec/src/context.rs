@@ -4,9 +4,11 @@
 //! Todo aquí es puro (no toca Docker): de un workflow, un job y los datos de la ejecución sale,
 //! para cada paso, la orden exacta que hay que lanzar en el contenedor.
 
+use std::time::Duration;
+
 use indexmap::IndexMap;
 use lcr_workflow::expr::{
-    Contexts, EvalEnv, ExprError, ExprValue, JobStatus, evaluate_value, render,
+    Contexts, EvalEnv, ExprError, ExprValue, JobStatus, evaluate_condition, evaluate_value, render,
 };
 use lcr_workflow::matrix::Combination;
 use lcr_workflow::{
@@ -26,6 +28,8 @@ pub const RUNNER_TEMP_DIR: &str = "/github/runner_temp";
 pub const EVENT_PATH: &str = "/github/workflow/event.json";
 /// Caché de herramientas de las acciones `setup-*`; la imagen de `act` la trae creada.
 pub const TOOL_CACHE_DIR: &str = "/opt/hostedtoolcache";
+/// `timeout-minutes` de un job que no lo pone, el mismo que GitHub.
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(360 * 60);
 /// `PATH` si la imagen no trae uno: el de serie de las imágenes de Debian y Ubuntu.
 pub const FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -43,6 +47,8 @@ pub enum StepError {
     UnknownJob(String),
     #[error("job `{job}` has no step {index}")]
     NoSuchStep { job: String, index: usize },
+    #[error("{path}: must be a positive number of minutes, got `{value}`")]
+    InvalidTimeout { path: String, value: String },
 }
 
 /// Datos de la ejecución que no dependen del job: lo que GitHub pone en el contexto `github`.
@@ -281,6 +287,9 @@ impl JobEnvironment {
         let strategy = strategy_context(&job, matrix, &contexts)?;
         contexts.insert("strategy", strategy);
         contexts.insert("job", job_context(JobStatus::Success));
+        // `needs` lo rellena el planificador (Fase 4); un job sin `needs` lo ve vacío, como en
+        // GitHub.
+        contexts.insert("needs", ExprValue::Object(IndexMap::new()));
 
         let mut env = Env::new();
         render_env_layer(&workflow.env, &mut env, &contexts, |key| {
@@ -376,10 +385,7 @@ impl JobEnvironment {
         contexts.insert("job", job_context(status));
 
         // El paso ve en `env` lo de workflow, job y `GITHUB_ENV` mientras evalúa su propio `env`.
-        let mut env = self.env.clone();
-        for (key, value) in &self.file_env {
-            env.insert(key.clone(), value.clone());
-        }
+        let mut env = self.visible_env();
         render_env_layer(&step.env, &mut env, &contexts, |key| {
             path(&format!("env.{key}"))
         })?;
@@ -435,6 +441,159 @@ impl JobEnvironment {
             argv,
             working_directory,
         })
+    }
+
+    /// Evalúa el `if:` del job (sin él, solo corre si todo va bien).
+    pub fn job_condition(&self) -> Result<bool, StepError> {
+        let eval = EvalEnv::new(&self.contexts);
+        evaluate_condition(self.job.if_condition.as_deref(), &eval).map_err(|source| {
+            StepError::Expr {
+                path: format!("jobs.{}.if", self.job.id),
+                source,
+            }
+        })
+    }
+
+    /// `timeout-minutes` del job, o el de serie de GitHub.
+    pub fn job_timeout(&self) -> Result<Duration, StepError> {
+        let path = format!("jobs.{}.timeout-minutes", self.job.id);
+        let timeout = minutes(
+            self.job.timeout_minutes.as_ref(),
+            &self.job_eval_contexts(),
+            &path,
+        )?;
+        Ok(timeout.unwrap_or(DEFAULT_JOB_TIMEOUT))
+    }
+
+    /// `continue-on-error` del job: si falla, la ejecución no se da por fallida.
+    pub fn job_continue_on_error(&self) -> Result<bool, StepError> {
+        flag(
+            &self.job.continue_on_error,
+            &self.job_eval_contexts(),
+            &format!("jobs.{}.continue-on-error", self.job.id),
+        )
+    }
+
+    /// Evalúa las `outputs` del job al terminar. Una que no se puede evaluar no tumba el job:
+    /// se queda fuera y vuelve como aviso, que es lo que hace GitHub.
+    pub fn job_outputs(
+        &self,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> (IndexMap<String, String>, Vec<StepError>) {
+        let mut contexts = self.contexts.clone();
+        contexts.insert("steps", steps.to_value());
+        contexts.insert("job", job_context(status));
+        contexts.insert("env", env_value(&self.visible_env()));
+        let eval = EvalEnv {
+            status,
+            ..EvalEnv::new(&contexts)
+        };
+        let mut outputs = IndexMap::new();
+        let mut errors = Vec::new();
+        for (key, template) in &self.job.outputs {
+            match render(template, &eval) {
+                Ok(value) => {
+                    outputs.insert(key.clone(), value);
+                }
+                Err(source) => errors.push(StepError::Expr {
+                    path: format!("jobs.{}.outputs.{key}", self.job.id),
+                    source,
+                }),
+            }
+        }
+        (outputs, errors)
+    }
+
+    /// Evalúa el `if:` de un paso. Se hace antes de su `env`, así que ve el entorno de workflow,
+    /// job y `GITHUB_ENV`, pero no el suyo propio.
+    pub fn step_condition(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<bool, StepError> {
+        let (step, contexts) = self.step_eval_contexts(index, steps, status)?;
+        let eval = EvalEnv {
+            status,
+            ..EvalEnv::new(&contexts)
+        };
+        evaluate_condition(step.if_condition.as_deref(), &eval).map_err(|source| StepError::Expr {
+            path: self.step_path(index, "if"),
+            source,
+        })
+    }
+
+    /// `continue-on-error` de un paso.
+    pub fn step_continue_on_error(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<bool, StepError> {
+        let (step, contexts) = self.step_eval_contexts(index, steps, status)?;
+        flag(
+            &step.continue_on_error,
+            &contexts,
+            &self.step_path(index, "continue-on-error"),
+        )
+    }
+
+    /// `timeout-minutes` de un paso; sin él, el paso solo lo limita el del job.
+    pub fn step_timeout(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<Option<Duration>, StepError> {
+        let (step, contexts) = self.step_eval_contexts(index, steps, status)?;
+        minutes(
+            step.timeout_minutes.as_ref(),
+            &contexts,
+            &self.step_path(index, "timeout-minutes"),
+        )
+    }
+
+    fn step_path(&self, index: usize, field: &str) -> String {
+        format!("jobs.{}.steps[{index}].{field}", self.job.id)
+    }
+
+    /// Contextos del job con el `env` de workflow y job, para sus propios campos.
+    fn job_eval_contexts(&self) -> Contexts {
+        let mut contexts = self.contexts.clone();
+        contexts.insert("env", env_value(&self.env));
+        contexts
+    }
+
+    /// Entorno de workflow y job con lo de `GITHUB_ENV` encima.
+    fn visible_env(&self) -> Env {
+        let mut env = self.env.clone();
+        for (key, value) in &self.file_env {
+            env.insert(key.clone(), value.clone());
+        }
+        env
+    }
+
+    /// Contextos para los campos de un paso que se evalúan antes de su `env`.
+    fn step_eval_contexts(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<(&Step, Contexts), StepError> {
+        let step = self.steps.get(index).ok_or_else(|| StepError::NoSuchStep {
+            job: self.job.id.clone(),
+            index,
+        })?;
+        let mut contexts = self.contexts.clone();
+        contexts.insert(
+            "github",
+            github_context(&self.run, &self.job.id, Some(&self.action_id(index, step))),
+        );
+        contexts.insert("steps", steps.to_value());
+        contexts.insert("job", job_context(status));
+        contexts.insert("env", env_value(&self.visible_env()));
+        Ok((step, contexts))
     }
 
     /// `GITHUB_ACTION` de un paso `run`: su `id`, o `__run`, `__run_2`… por orden entre los que
@@ -512,6 +671,54 @@ impl JobEnvironment {
         }
         env
     }
+}
+
+/// Evalúa un `continue-on-error`.
+fn flag(value: &BoolOrExpr, contexts: &Contexts, path: &str) -> Result<bool, StepError> {
+    match value {
+        BoolOrExpr::Literal(flag) => Ok(*flag),
+        BoolOrExpr::Expr(text) => evaluate_value(text, &EvalEnv::new(contexts))
+            .map(|value| value.is_truthy())
+            .map_err(|source| StepError::Expr {
+                path: path.to_owned(),
+                source,
+            }),
+    }
+}
+
+/// Evalúa un `timeout-minutes`. Admite fracciones de minuto; cero, negativo o algo que no sea un
+/// número es un error, no «sin límite».
+fn minutes(
+    value: Option<&NumberOrExpr>,
+    contexts: &Contexts,
+    path: &str,
+) -> Result<Option<Duration>, StepError> {
+    let (number, written) = match value {
+        None => return Ok(None),
+        Some(NumberOrExpr::Literal(number)) => (*number, number.to_string()),
+        Some(NumberOrExpr::Expr(text)) => {
+            let value = evaluate_value(text, &EvalEnv::new(contexts)).map_err(|source| {
+                StepError::Expr {
+                    path: path.to_owned(),
+                    source,
+                }
+            })?;
+            (value.to_number(), value.to_display_string())
+        }
+    };
+    if !number.is_finite() || number <= 0.0 {
+        return Err(StepError::InvalidTimeout {
+            path: path.to_owned(),
+            value: written,
+        });
+    }
+    // `from_secs_f64` entra en pánico si no cabe; un workflow no puede tumbar el runner.
+    Duration::try_from_secs_f64(number * 60.0)
+        .map(Some)
+        .map_err(|_| StepError::InvalidTimeout {
+            path: path.to_owned(),
+            value: written,
+        })
 }
 
 /// Evalúa una capa de `env` sobre lo acumulado: cada valor ve en `env` las capas anteriores.
@@ -1012,5 +1219,163 @@ jobs:
         let new = |job| JobEnvironment::new(&workflow, job, None, &run_info(), &IndexMap::new());
         assert!(matches!(new("call"), Err(StepError::Unsupported { .. })));
         assert!(matches!(new("missing"), Err(StepError::UnknownJob(_))));
+    }
+
+    const CONTROL: &str = r#"
+on: push
+env:
+  SLOW: "2"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ env.SLOW }}
+    continue-on-error: ${{ github.ref_name != 'main' }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      status: ${{ job.status }}
+      broken: ${{ fromJSON('{') }}
+    steps:
+      - id: meta
+        run: echo meta
+      - if: failure()
+        run: echo only on failure
+      - if: env.FROM_FILE == 'yes'
+        env:
+          FROM_FILE: "no"
+        run: echo sees GITHUB_ENV, not its own env
+      - if: steps.meta.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 0.5
+        run: echo tolerated
+      - timeout-minutes: 0
+        run: echo bad timeout
+      - if: ${{ nope.value }}
+        timeout-minutes: ${{ env.MISSING }}
+        run: echo bad expressions
+  plain:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - run: echo plain
+"#;
+
+    fn meta_succeeded() -> StepsState {
+        let mut steps = StepsState::default();
+        steps.record(
+            "meta",
+            StepRecord {
+                outcome: StepConclusion::Success,
+                conclusion: StepConclusion::Success,
+                outputs: IndexMap::from([("version".to_owned(), "1.2.3".to_owned())]),
+            },
+        );
+        steps
+    }
+
+    #[test]
+    fn step_conditions_use_status_steps_and_visible_env() {
+        let mut env = job_env(CONTROL, "build");
+        let steps = meta_succeeded();
+        assert!(
+            env.step_condition(0, &steps, JobStatus::Success)
+                .expect("if")
+        );
+        assert!(
+            !env.step_condition(0, &steps, JobStatus::Failure)
+                .expect("if")
+        );
+        assert!(
+            !env.step_condition(1, &steps, JobStatus::Success)
+                .expect("if")
+        );
+        assert!(
+            env.step_condition(1, &steps, JobStatus::Failure)
+                .expect("if")
+        );
+        assert!(
+            !env.step_condition(2, &steps, JobStatus::Success)
+                .expect("if")
+        );
+        let mut commands = FileCommands::default();
+        commands
+            .env
+            .push(("FROM_FILE".to_owned(), "yes".to_owned()));
+        env.apply_file_commands(&commands);
+        assert!(
+            env.step_condition(2, &steps, JobStatus::Success)
+                .expect("if")
+        );
+        assert!(
+            env.step_condition(3, &steps, JobStatus::Success)
+                .expect("if")
+        );
+        assert!(
+            !env.step_condition(3, &StepsState::default(), JobStatus::Success)
+                .expect("if")
+        );
+        let error = env
+            .step_condition(5, &steps, JobStatus::Success)
+            .expect_err("unknown context");
+        assert!(error.to_string().starts_with("jobs.build.steps[5].if:"));
+    }
+
+    #[test]
+    fn step_continue_on_error_and_timeouts() {
+        let env = job_env(CONTROL, "build");
+        let steps = StepsState::default();
+        let status = JobStatus::Success;
+        assert!(!env.step_continue_on_error(0, &steps, status).expect("flag"));
+        assert!(env.step_continue_on_error(3, &steps, status).expect("flag"));
+        assert_eq!(env.step_timeout(0, &steps, status).expect("none"), None);
+        assert_eq!(
+            env.step_timeout(3, &steps, status).expect("half minute"),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            env.step_timeout(4, &steps, status),
+            Err(StepError::InvalidTimeout {
+                path: "jobs.build.steps[4].timeout-minutes".to_owned(),
+                value: "0".to_owned(),
+            })
+        );
+        // Una variable que no existe vale cadena vacía, que como número es 0: error, no «sin
+        // límite».
+        assert!(matches!(
+            env.step_timeout(5, &steps, status),
+            Err(StepError::InvalidTimeout { .. })
+        ));
+        assert!(matches!(
+            env.step_timeout(9, &steps, status),
+            Err(StepError::NoSuchStep { index: 9, .. })
+        ));
+    }
+
+    #[test]
+    fn job_condition_timeout_and_continue_on_error() {
+        let build = job_env(CONTROL, "build");
+        assert!(build.job_condition().expect("no if"));
+        assert_eq!(
+            build.job_timeout().expect("timeout"),
+            Duration::from_secs(120)
+        );
+        assert!(!build.job_continue_on_error().expect("flag"));
+        let plain = job_env(CONTROL, "plain");
+        assert!(!plain.job_condition().expect("if"));
+        assert_eq!(plain.job_timeout().expect("default"), DEFAULT_JOB_TIMEOUT);
+    }
+
+    #[test]
+    fn job_outputs_are_rendered_and_bad_ones_reported() {
+        let env = job_env(CONTROL, "build");
+        let (outputs, errors) = env.job_outputs(&meta_succeeded(), JobStatus::Failure);
+        assert_eq!(outputs["version"], "1.2.3");
+        assert_eq!(outputs["status"], "failure");
+        assert!(!outputs.contains_key("broken"));
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]
+                .to_string()
+                .starts_with("jobs.build.outputs.broken:")
+        );
     }
 }
