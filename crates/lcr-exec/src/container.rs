@@ -545,6 +545,35 @@ impl JobContainer {
             .map_err(|error| ExecError::docker(format!("write `{}`", first.path), error))
     }
 
+    /// Copia la carpeta `source` del host en `target` (ruta absoluta) dentro del contenedor.
+    /// Los enlaces simbólicos se copian como enlaces, sin seguirlos: uno que apunte fuera de la
+    /// carpeta no puede meter en el contenedor ficheros del host.
+    pub async fn copy_dir(&self, source: &Path, target: &str) -> Result<(), ExecError> {
+        let write_error = |reason: String| ExecError::WriteFile {
+            path: target.to_owned(),
+            reason,
+        };
+        let relative = target.trim_start_matches('/').trim_end_matches('/');
+        if relative.is_empty() || !target.starts_with('/') {
+            return Err(write_error(
+                "the path must be absolute and not `/`".to_owned(),
+            ));
+        }
+        let mut builder = tar::Builder::new(Vec::new());
+        builder.follow_symlinks(false);
+        builder
+            .append_dir_all(relative, source)
+            .map_err(|error| write_error(error.to_string()))?;
+        let archive = builder
+            .into_inner()
+            .map_err(|error| write_error(error.to_string()))?;
+        let options = UploadToContainerOptionsBuilder::default().path("/").build();
+        self.docker
+            .upload_to_container(&self.id, Some(options), body_full(archive.into()))
+            .await
+            .map_err(|error| ExecError::docker(format!("copy into `{target}`"), error))
+    }
+
     /// Lee los ficheros normales que hay directamente en la carpeta `dir` (nombre → contenido).
     /// Si en total pasan de `max_bytes`, es un error: un paso no puede llenar la memoria del
     /// runner escribiendo un fichero enorme.
