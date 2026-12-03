@@ -62,10 +62,28 @@ este proyecto no hace.
      primero. Las temporales de procesos muertos se borran al arrancar.
    - Tope de 10 GiB por entrada, como GitHub. La limpieza por tamaño y antigüedad va con la casilla
      de cachés de la Fase 4; al acertar se toca la fecha del archivo para poder hacerla por uso.
-7. **Artefactos, en la misma pieza y en un segundo incremento**: por ejecución
-   (`~/.cache/lcr/results/runs/<run>/`), con el `ArtifactService` sobre los mismos blobs. Mientras
-   no estén, `ArtifactService` responde `unimplemented` con el motivo, la acción falla con ese
-   mensaje y el paso queda en rojo: no se finge una subida.
+7. **Artefactos, en la misma pieza** (segundo incremento, hecho el 2026-12-03): el
+   `ArtifactService` sobre los mismos blobs, leído en `upload-artifact@v7` y
+   `download-artifact@v8`:
+   - **Por ejecución**, en `~/.cache/lcr/results/runs/<run>/<id>/{artifact.json,archive}`: todos
+     los jobs de la ejecución los ven, y una ejecución no puede nombrar los de otra (el
+     `workflow_run_backend_id` de la petición tiene que ser el del token; si no, `permission_denied`).
+     Crear y finalizar exige además el job del token.
+   - **Nombre único** en la ejecución: repetirlo (subido o subiéndose) es `already_exists` (409),
+     que la acción no reintenta y enseña con el mensaje. `overwrite: true` funciona porque la
+     acción lista, borra y vuelve a crear.
+   - **Ids crecientes que no se reutilizan** (un `last-id` por ejecución): `download-artifact` se
+     queda con el de id mayor cuando hay varios con el mismo nombre.
+   - **`FinalizeArtifact` comprueba tamaño y SHA-256** contra lo que dice la acción; si no casan,
+     `invalid_argument` y la subida se tira. El digest guardado (`sha256:<hex>`) es el que
+     `ListArtifacts` devuelve y `download-artifact` vuelve a comprobar al bajar.
+   - **La bajada lleva el tipo guardado** (`mime_type` de `CreateArtifact`, `application/zip` por
+     defecto) y `Content-Disposition` con `filename*` (RFC 5987): así la acción descomprime los zip
+     y guarda tal cual, con su nombre, los subidos con `archive: false`.
+   - **Caducidad**: la de `expires_at` (`retention-days`) o 90 días, como GitHub; los caducados no
+     se listan y se borran al arrancar el servicio. `lcr run` dice al acabar dónde han quedado.
+   - Los errores son de Twirp con `msg`, no `ok: false`: la acción enseña `msg` y, al ser 4xx, no
+     reintenta; solo los 5xx se reintentan.
 
 ## Consecuencias
 
@@ -77,5 +95,7 @@ este proyecto no hace.
   el servicio no responde) y el job sigue; el aviso se ve en el log del paso.
 - Sin verificar contra GitHub: el orden exacto de la búsqueda entre la rama base y la rama por
   defecto, y los mensajes de `ok: false`, que aquí son propios.
+- `download-artifact` con `github-token`/`run-id` lee de la API REST pública de GitHub, que no
+  conoce las ejecuciones de `lcr`: falla con la respuesta de la API, no se finge.
 - `actions/cache@v3` y anteriores (protocolo v1) y `upload-artifact@v3` siguen sin funcionar,
   igual que en GitHub, que los retiró.
