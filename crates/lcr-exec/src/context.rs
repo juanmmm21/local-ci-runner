@@ -13,13 +13,17 @@ use lcr_workflow::expr::{
 use lcr_workflow::matrix::Combination;
 use lcr_workflow::{
     ActionManifest, ActionOutput, ActionRef, ActionRuns, BoolOrExpr, CompositeAction, Defaults,
-    Env, Job, JobBody, NodeAction, NumberOrExpr, Step, StepAction, Workflow,
+    DockerAction, DockerImage, Env, Job, JobBody, NodeAction, NumberOrExpr, Step, StepAction,
+    Workflow,
 };
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 
 use crate::actions::ResolvedAction;
 use crate::container::{ReadOnlyMount, WORKSPACE_DIR};
+use crate::docker_action::{
+    ACTION_HOME_DIR, DockerRun, DockerStepImage, DockerfileOutside, build_image, split_args,
+};
 use crate::file_commands::{FileCommand, FileCommands, PrependPath};
 use crate::shell::ShellCommand;
 use crate::workflow_commands::{Annotation, AnnotationLevel, LogEntry};
@@ -293,6 +297,16 @@ pub struct PreparedStep {
     pub working_directory: String,
     /// Avisos del runner sobre el paso antes de lanzarlo (entradas que la acción no espera…).
     pub messages: Vec<LogEntry>,
+    /// `Some` en las acciones de Docker: el paso corre en un contenedor propio y no en el del
+    /// job, así que `script` y `argv` van vacíos.
+    pub docker: Option<DockerRun>,
+}
+
+/// La acción de Docker de un paso: con manifiesto (`runs.using: docker`) o `uses: docker://`.
+#[derive(Debug, Clone, Copy)]
+enum DockerSource<'a> {
+    Manifest(&'a ResolvedAction, &'a ActionManifest, &'a DockerAction),
+    Image(&'a str),
 }
 
 /// Lo que distingue a los pasos de dentro de una acción compuesta de los del job.
@@ -704,11 +718,17 @@ impl JobEnvironment {
             StepPhase::Pre => matches!(
                 self.actions.get(&index),
                 Some(Ok(ResolvedAction::Manifest { sha: Some(_), manifest, .. }))
-                    if matches!(&manifest.runs, ActionRuns::Node(node) if node.pre.is_some())
+                    if match &manifest.runs {
+                        ActionRuns::Node(node) => node.pre.is_some(),
+                        ActionRuns::Docker(docker) => docker.pre_entrypoint.is_some(),
+                        ActionRuns::Composite(_) => false,
+                    }
             ),
-            StepPhase::Post => self
-                .node_action(index)
-                .is_some_and(|(_, node)| node.post.is_some()),
+            StepPhase::Post => match self.manifest_runs(index) {
+                Some(ActionRuns::Node(node)) => node.post.is_some(),
+                Some(ActionRuns::Docker(docker)) => docker.post_entrypoint.is_some(),
+                _ => false,
+            },
         }
     }
 
@@ -726,6 +746,53 @@ impl JobEnvironment {
             }
         }
         mounts
+    }
+
+    /// Cómo corre la acción con manifiesto del paso `index`, si ya está cargada.
+    fn manifest_runs(&self, index: usize) -> Option<&ActionRuns> {
+        match self.actions.get(&index) {
+            Some(Ok(ResolvedAction::Manifest { manifest, .. })) => Some(&manifest.runs),
+            _ => None,
+        }
+    }
+
+    /// Imágenes de las acciones de Docker ya cargadas (también las de dentro de compuestas), una
+    /// vez cada una, con lo escrito en su `uses:`. Las de `Dockerfile` locales se construyen al
+    /// llegar a su paso, porque su código puede cambiar; una con el `Dockerfile` fuera de la
+    /// acción falla en su paso.
+    pub fn docker_images(&self) -> Vec<(String, DockerStepImage)> {
+        let mut images: Vec<(String, DockerStepImage)> = Vec::new();
+        for action in self.actions.values().chain(self.nested_actions.values()) {
+            let image = match action {
+                Ok(ResolvedAction::DockerImage(image)) => (
+                    format!("docker://{image}"),
+                    DockerStepImage::Registry(image.clone()),
+                ),
+                Ok(ResolvedAction::Manifest {
+                    written,
+                    sha: Some(_),
+                    dir,
+                    manifest,
+                    ..
+                }) => match &manifest.runs {
+                    ActionRuns::Docker(docker) => match &docker.image {
+                        DockerImage::Registry(image) => {
+                            (written.clone(), DockerStepImage::Registry(image.clone()))
+                        }
+                        DockerImage::Dockerfile(file) => match build_image(dir, file, true) {
+                            Ok(image) => (written.clone(), image),
+                            Err(_) => continue,
+                        },
+                    },
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if !images.iter().any(|(_, seen)| seen == &image.1) {
+                images.push(image);
+            }
+        }
+        images
     }
 
     /// La acción de JavaScript del paso `index`, si lo es y ya está cargada.
@@ -795,28 +862,32 @@ impl JobEnvironment {
             index,
         })?;
         let path = |field: &str| self.step_path(index, field);
-        let (node_action, with) = match &step.action {
-            StepAction::Run(_) => (None, None),
+        let (node_action, docker_action, with) = match &step.action {
+            StepAction::Run(_) => (None, None, None),
             StepAction::Uses { with, .. } => match self.actions.get(&index) {
                 Some(Ok(action @ ResolvedAction::Manifest { manifest, .. })) => {
                     match &manifest.runs {
-                        ActionRuns::Node(node) => (Some((action, &**manifest, node)), Some(with)),
-                        _ => {
+                        ActionRuns::Node(node) => {
+                            (Some((action, &**manifest, node)), None, Some(with))
+                        }
+                        ActionRuns::Docker(docker) => (
+                            None,
+                            Some(DockerSource::Manifest(action, manifest, docker)),
+                            Some(with),
+                        ),
+                        ActionRuns::Composite(_) => {
                             return Err(StepError::Unsupported {
                                 path: path("uses"),
                                 reason: format!(
-                                    "{}, which lcr does not run yet",
+                                    "{}, which runs step by step and not as a single process",
                                     action.describe()
                                 ),
                             });
                         }
                     }
                 }
-                Some(Ok(action)) => {
-                    return Err(StepError::Unsupported {
-                        path: path("uses"),
-                        reason: format!("{}, which lcr does not run yet", action.describe()),
-                    });
+                Some(Ok(ResolvedAction::DockerImage(image))) => {
+                    (None, Some(DockerSource::Image(image)), Some(with))
                 }
                 Some(Err(message)) => {
                     return Err(StepError::Action {
@@ -900,6 +971,91 @@ impl JobEnvironment {
                 ],
                 working_directory: WORKSPACE_DIR.to_owned(),
                 messages,
+                docker: None,
+            });
+        }
+
+        if let (Some(source), Some(with)) = (docker_action, with) {
+            let mut messages = Vec::new();
+            let (inputs, docker, action_env) = match source {
+                DockerSource::Image(image) => {
+                    // Un `docker://` no tiene manifiesto: todo `with:` llega como entrada y
+                    // `args` y `entrypoint` son además los del contenedor.
+                    let mut inputs = Env::new();
+                    for (key, value) in with {
+                        let rendered = render(value, &eval).map_err(|source| StepError::Expr {
+                            path: path(&format!("with.{key}")),
+                            source,
+                        })?;
+                        inputs.insert(key.clone(), rendered);
+                    }
+                    let docker = DockerRun {
+                        image: DockerStepImage::Registry(image.to_owned()),
+                        entrypoint: inputs
+                            .get("entrypoint")
+                            .filter(|entrypoint| !entrypoint.is_empty())
+                            .cloned(),
+                        args: inputs
+                            .get("args")
+                            .map(|args| split_args(args))
+                            .unwrap_or_default(),
+                    };
+                    (inputs, docker, Env::new())
+                }
+                DockerSource::Manifest(action, manifest, docker) => {
+                    let inputs = action_inputs(manifest, with, &eval, &path, &mut messages)?;
+                    let (run, action_env) = docker_manifest_run(
+                        action,
+                        docker,
+                        phase,
+                        &inputs,
+                        &contexts,
+                        status,
+                        &path("uses"),
+                    )?;
+                    (inputs, run, action_env)
+                }
+            };
+            // El `env` de `runs` va por encima del del paso, y las variables por defecto de
+            // GitHub por encima de los dos.
+            let mut user_env = env.clone();
+            user_env.extend(action_env);
+            let mut process_env = self.process_env(&user_env, &action_id, slot);
+            // `GITHUB_PATH` habla de rutas del contenedor del job; la acción usa el `PATH` de su
+            // imagen salvo que el paso ponga uno a mano.
+            match user_env.get("PATH") {
+                Some(written) => {
+                    process_env.insert("PATH".to_owned(), written.clone());
+                }
+                None => {
+                    process_env.shift_remove("PATH");
+                }
+            }
+            for (name, value) in inputs {
+                process_env.insert(input_variable(&name), value);
+            }
+            for (key, value) in state {
+                process_env.insert(format!("STATE_{key}"), value.clone());
+            }
+            let (repository, git_ref) = match &step.action {
+                StepAction::Uses { reference, .. } => remote_identity(reference),
+                StepAction::Run(_) => (String::new(), String::new()),
+            };
+            process_env.insert("GITHUB_ACTION_REPOSITORY".to_owned(), repository);
+            process_env.insert("GITHUB_ACTION_REF".to_owned(), git_ref);
+            process_env.insert("HOME".to_owned(), ACTION_HOME_DIR.to_owned());
+            return Ok(PreparedStep {
+                index,
+                phase,
+                slot,
+                name,
+                env: process_env,
+                action_id,
+                script: None,
+                argv: Vec::new(),
+                working_directory: WORKSPACE_DIR.to_owned(),
+                messages,
+                docker: Some(docker),
             });
         }
 
@@ -951,6 +1107,7 @@ impl JobEnvironment {
             argv,
             working_directory,
             messages: Vec::new(),
+            docker: None,
         })
     }
 
@@ -997,11 +1154,13 @@ impl JobEnvironment {
         steps: &StepsState,
         status: JobStatus,
     ) -> Result<bool, StepError> {
-        let condition = match (phase, self.node_action(index)) {
+        let condition = match (phase, self.manifest_runs(index)) {
             (StepPhase::Main, _) => return self.step_condition(index, steps, status),
-            (StepPhase::Pre, Some((_, node))) => node.pre_if.as_deref(),
-            (StepPhase::Post, Some((_, node))) => node.post_if.as_deref(),
-            (_, None) => {
+            (StepPhase::Pre, Some(ActionRuns::Node(node))) => node.pre_if.as_deref(),
+            (StepPhase::Post, Some(ActionRuns::Node(node))) => node.post_if.as_deref(),
+            (StepPhase::Pre, Some(ActionRuns::Docker(docker))) => docker.pre_if.as_deref(),
+            (StepPhase::Post, Some(ActionRuns::Docker(docker))) => docker.post_if.as_deref(),
+            _ => {
                 return Err(StepError::NoSuchStep {
                     job: self.job.id.clone(),
                     index,
@@ -1399,6 +1558,86 @@ fn action_inputs(
         )));
     }
     Ok(inputs)
+}
+
+/// Contenedor y `env` de una acción de Docker con manifiesto en la fase `phase`. `runs.env` y
+/// `runs.args` se evalúan con el contexto `inputs` de la acción; los argumentos solo van a la
+/// parte principal: `pre-entrypoint` y `post-entrypoint` son scripts sueltos (ADR 0006).
+fn docker_manifest_run(
+    action: &ResolvedAction,
+    docker: &DockerAction,
+    phase: StepPhase,
+    inputs: &Env,
+    contexts: &Contexts,
+    status: JobStatus,
+    uses_path: &str,
+) -> Result<(DockerRun, Env), StepError> {
+    let ResolvedAction::Manifest { dir, sha, .. } = action else {
+        return Err(StepError::Action {
+            path: uses_path.to_owned(),
+            message: format!("{} has no manifest", action.describe()),
+        });
+    };
+    let image = match &docker.image {
+        DockerImage::Registry(image) => DockerStepImage::Registry(image.clone()),
+        DockerImage::Dockerfile(file) => {
+            build_image(dir, file, sha.is_some()).map_err(|DockerfileOutside(file)| {
+                StepError::Action {
+                    path: uses_path.to_owned(),
+                    message: format!(
+                        "{}: `runs.image` `{file}` is not a Dockerfile inside the action",
+                        action.describe()
+                    ),
+                }
+            })?
+        }
+    };
+    let mut contexts = contexts.clone();
+    contexts.insert(
+        "inputs",
+        ExprValue::Object(
+            inputs
+                .iter()
+                .map(|(name, value)| (name.clone(), ExprValue::string(value.clone())))
+                .collect(),
+        ),
+    );
+    let eval = EvalEnv {
+        status,
+        ..EvalEnv::new(&contexts)
+    };
+    let field_error = |field: String| {
+        move |source| StepError::Expr {
+            path: format!("{uses_path} (runs.{field} of the action)"),
+            source,
+        }
+    };
+    let mut env = Env::new();
+    for (key, value) in &docker.env {
+        env.insert(
+            key.clone(),
+            render(value, &eval).map_err(field_error(format!("env.{key}")))?,
+        );
+    }
+    let (entrypoint, args) = match phase {
+        StepPhase::Main => {
+            let mut args = Vec::with_capacity(docker.args.len());
+            for (position, arg) in docker.args.iter().enumerate() {
+                args.push(render(arg, &eval).map_err(field_error(format!("args[{position}]")))?);
+            }
+            (docker.entrypoint.clone(), args)
+        }
+        StepPhase::Pre => (docker.pre_entrypoint.clone(), Vec::new()),
+        StepPhase::Post => (docker.post_entrypoint.clone(), Vec::new()),
+    };
+    Ok((
+        DockerRun {
+            image,
+            entrypoint,
+            args,
+        },
+        env,
+    ))
 }
 
 /// `INPUT_<NOMBRE>` con el nombre en mayúsculas y los espacios como `_`, como `@actions/core`.
@@ -2033,10 +2272,9 @@ jobs:
                 message: "can't find `action.yml`".to_owned()
             }
         );
-        assert!(
-            error(&env, 2)
-                .to_string()
-                .contains("Docker container action")
+        assert_eq!(
+            prepare(&env, 2).docker.map(|docker| docker.image),
+            Some(DockerStepImage::Registry("alpine:3".to_owned()))
         );
 
         env.set_node(Some(node("18.20.1")));
@@ -2598,6 +2836,209 @@ runs:
             error
                 .to_string()
                 .contains("nested more than 10 levels deep")
+        );
+    }
+
+    const DOCKER_WORKFLOW: &str = r#"
+on: push
+env:
+  FROM_WORKFLOW: w
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo first
+      - id: lint
+        uses: owner/linter@v1
+        with:
+          level: ${{ format('{0}', 'strict') }}
+        env:
+          STEP: on
+      - uses: docker://alpine:3
+        with:
+          entrypoint: /bin/sh
+          args: -c "echo hello world"
+          extra: x
+      - uses: ./local-docker
+"#;
+
+    const LINTER: &str = r#"
+inputs:
+  level:
+    default: normal
+  color:
+    default: auto
+runs:
+  using: docker
+  image: docker/Dockerfile
+  env:
+    LINT_LEVEL: ${{ inputs.level }}
+    STEP: overridden
+  entrypoint: /entry.sh
+  args:
+    - --level=${{ inputs.level }}
+    - ${{ inputs.color }}
+  pre-entrypoint: /pre.sh
+  post-entrypoint: /post.sh
+  post-if: failure()
+"#;
+
+    fn docker_env() -> JobEnvironment {
+        let mut env = job_env(DOCKER_WORKFLOW, "build");
+        env.set_action(1, Ok(node_action("owner/linter@v1", Some(SHA), LINTER)));
+        env.set_action(2, Ok(ResolvedAction::DockerImage("alpine:3".to_owned())));
+        env.set_image_path(Some("/usr/bin:/bin".to_owned()));
+        env.apply_file_commands(&FileCommands {
+            env: [("FROM_FILE".to_owned(), "f".to_owned())]
+                .into_iter()
+                .collect(),
+            path: vec!["/opt/tool/bin".to_owned()],
+            ..FileCommands::default()
+        });
+        env
+    }
+
+    #[test]
+    fn docker_actions_get_their_image_entrypoint_args_and_env() {
+        let env = docker_env();
+        let step = prepare(&env, 1);
+        let docker = step.docker.clone().expect("docker step");
+        assert_eq!(
+            docker.image,
+            DockerStepImage::Build {
+                context: std::path::PathBuf::from("/cache/checkout/docker"),
+                dockerfile: "Dockerfile".to_owned(),
+                tag: docker.image.reference().to_owned(),
+                reuse: true,
+            }
+        );
+        assert_eq!(docker.entrypoint.as_deref(), Some("/entry.sh"));
+        assert_eq!(docker.args, ["--level=strict", "auto"]);
+        assert!(step.script.is_none() && step.argv.is_empty());
+        assert_eq!(step.working_directory, WORKSPACE_DIR);
+        let var = |key: &str| step.env.get(key).map(String::as_str);
+        assert_eq!(var("INPUT_LEVEL"), Some("strict"));
+        assert_eq!(var("INPUT_COLOR"), Some("auto"));
+        assert_eq!(var("LINT_LEVEL"), Some("strict"));
+        // `runs.env` pisa el `env` del paso; workflow y `GITHUB_ENV` llegan igual.
+        assert_eq!(var("STEP"), Some("overridden"));
+        assert_eq!(var("FROM_WORKFLOW"), Some("w"));
+        assert_eq!(var("FROM_FILE"), Some("f"));
+        // El `PATH` del job (con `GITHUB_PATH`) no sirve dentro de otra imagen.
+        assert_eq!(var("PATH"), None);
+        assert_eq!(var("HOME"), Some(ACTION_HOME_DIR));
+        assert_eq!(var("GITHUB_ACTION"), Some("lint"));
+        assert_eq!(var("GITHUB_ACTION_REPOSITORY"), Some("owner/linter"));
+        assert_eq!(var("GITHUB_ACTION_REF"), Some("v1"));
+        assert_eq!(var("GITHUB_WORKSPACE"), Some(WORKSPACE_DIR));
+        assert!(var("GITHUB_OUTPUT").is_some_and(|path| path.starts_with(RUNNER_TEMP_DIR)));
+    }
+
+    #[test]
+    fn docker_scheme_steps_take_args_and_entrypoint_from_with() {
+        let env = docker_env();
+        let step = prepare(&env, 2);
+        let docker = step.docker.clone().expect("docker step");
+        assert_eq!(
+            docker.image,
+            DockerStepImage::Registry("alpine:3".to_owned())
+        );
+        assert_eq!(docker.entrypoint.as_deref(), Some("/bin/sh"));
+        assert_eq!(docker.args, ["-c", "echo hello world"]);
+        assert_eq!(step.env.get("INPUT_EXTRA").map(String::as_str), Some("x"));
+        assert_eq!(
+            step.env.get("INPUT_ARGS").map(String::as_str),
+            Some(r#"-c "echo hello world""#)
+        );
+        assert!(
+            step.messages.is_empty(),
+            "no manifest, no unexpected inputs"
+        );
+        assert_eq!(
+            step.env.get("GITHUB_ACTION").map(String::as_str),
+            Some("__docker_alpine_3")
+        );
+    }
+
+    #[test]
+    fn docker_pre_and_post_entrypoints_run_without_args() {
+        let env = docker_env();
+        assert!(env.has_phase(1, StepPhase::Pre));
+        assert!(env.has_phase(1, StepPhase::Post));
+        assert!(!env.has_phase(2, StepPhase::Pre));
+        assert!(!env.has_phase(2, StepPhase::Post));
+        let state: Env = [("started".to_owned(), "1".to_owned())]
+            .into_iter()
+            .collect();
+        let steps = StepsState::default();
+        for (phase, entrypoint) in [(StepPhase::Pre, "/pre.sh"), (StepPhase::Post, "/post.sh")] {
+            let step = env
+                .prepare(1, phase, &steps, JobStatus::Success, &state)
+                .expect("phase");
+            let docker = step.docker.expect("docker step");
+            assert_eq!(docker.entrypoint.as_deref(), Some(entrypoint));
+            assert!(docker.args.is_empty());
+            assert_eq!(step.env.get("STATE_started").map(String::as_str), Some("1"));
+            assert_ne!(step.slot, 1);
+        }
+        assert!(
+            env.phase_condition(1, StepPhase::Pre, &steps, JobStatus::Success)
+                .expect("pre-if")
+        );
+        assert!(
+            !env.phase_condition(1, StepPhase::Post, &steps, JobStatus::Success)
+                .expect("post-if")
+        );
+        assert!(
+            env.phase_condition(1, StepPhase::Post, &steps, JobStatus::Failure)
+                .expect("post-if")
+        );
+    }
+
+    #[test]
+    fn docker_images_are_listed_once_and_local_builds_wait_for_their_step() {
+        let mut env = docker_env();
+        let local = r#"
+runs:
+  using: docker
+  image: Dockerfile
+"#;
+        env.set_action(3, Ok(node_action("./local-docker", None, local)));
+        let images = env.docker_images();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].0, "owner/linter@v1");
+        assert!(images[0].1.reference().starts_with("lcr-action:remote-"));
+        assert_eq!(
+            images[1],
+            (
+                "docker://alpine:3".to_owned(),
+                DockerStepImage::Registry("alpine:3".to_owned())
+            )
+        );
+        let docker = prepare(&env, 3).docker.expect("docker step");
+        assert!(matches!(
+            docker.image,
+            DockerStepImage::Build { reuse: false, .. }
+        ));
+        assert_eq!(docker.entrypoint, None);
+        assert!(docker.args.is_empty());
+    }
+
+    #[test]
+    fn docker_actions_with_a_dockerfile_outside_fail_with_the_field_path() {
+        let mut env = docker_env();
+        let outside = "runs:\n  using: docker\n  image: ../Dockerfile\n";
+        env.set_action(3, Ok(node_action("./local-docker", None, outside)));
+        let error = env
+            .prepare_step(3, &StepsState::default(), JobStatus::Success)
+            .expect_err("outside");
+        assert!(
+            matches!(&error, StepError::Action { path, .. } if path == "jobs.build.steps[3].uses")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("`../Dockerfile` is not a Dockerfile inside the action")
         );
     }
 }

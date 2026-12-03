@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod container;
 pub mod context;
+pub mod docker_action;
 pub mod file_commands;
 pub mod image;
 pub mod job;
@@ -27,6 +28,7 @@ pub use context::{
     DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep, RunInfo,
     StepConclusion, StepError, StepPhase, StepRecord, StepScript, StepsState,
 };
+pub use docker_action::{ACTION_HOME_DIR, DockerRun, DockerStepImage, split_args};
 pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};
 pub use job::{
