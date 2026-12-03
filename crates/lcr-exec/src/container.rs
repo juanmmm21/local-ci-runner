@@ -16,12 +16,15 @@ use bollard::errors::Error as DockerError;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder,
-    InspectContainerOptions, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
-    UploadToContainerOptionsBuilder,
+    BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
+    DownloadFromContainerOptionsBuilder, InspectContainerOptions, ListContainersOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, UploadToContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 use thiserror::Error;
+
+use crate::context::RUNNER_TEMP_DIR;
+use crate::docker_action::ACTION_HOME_DIR;
 
 /// Etiqueta que marca un contenedor como de `lcr`; la limpieza nunca toca otros.
 pub const MANAGED_LABEL: &str = "lcr.managed";
@@ -33,6 +36,14 @@ pub const JOB_LABEL: &str = "lcr.job";
 pub const WORKSPACE_DIR: &str = "/github/workspace";
 /// Dónde ve el job el código de las acciones remotas, de solo lectura.
 pub const ACTIONS_DIR: &str = "/github/actions";
+/// Contenedor del job del que cuelga el de una acción de Docker: se borra con él.
+pub const PARENT_LABEL: &str = "lcr.parent";
+/// Hueco del paso (ver [`crate::StepPhase::slot`]) que lanzó el contenedor de una acción.
+pub const SLOT_LABEL: &str = "lcr.slot";
+/// Carpetas del job que van en volúmenes anónimos en vez de en su capa, para que los
+/// contenedores de las acciones de Docker las vean en la misma ruta: scripts y ficheros de
+/// comandos (`RUNNER_TEMP`), el JSON del evento y el `HOME` de esas acciones.
+pub const SHARED_DIRS: [&str; 3] = [RUNNER_TEMP_DIR, "/github/workflow", ACTION_HOME_DIR];
 
 /// Rutas habituales del socket de Docker (normal y rootless) que un workspace nunca puede contener.
 const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
@@ -47,6 +58,8 @@ pub enum ExecError {
     InvalidWorkspace { path: PathBuf, reason: String },
     #[error("pulling image `{image}` failed: {message}")]
     Pull { image: String, message: String },
+    #[error("building image `{image}` failed: {message}")]
+    Build { image: String, message: String },
     #[error("cannot write `{path}` into the container: {reason}")]
     WriteFile { path: String, reason: String },
     #[error("cannot read `{path}` from the container: {reason}")]
@@ -62,6 +75,12 @@ pub enum ExecError {
 }
 
 impl ExecError {
+    /// Si el fallo es de la imagen de un paso (no se puede bajar o construir), que hace fallar
+    /// el paso, y no del demonio, que corta el job.
+    pub fn is_image_error(&self) -> bool {
+        matches!(self, ExecError::Pull { .. } | ExecError::Build { .. })
+    }
+
     fn docker(action: impl Into<String>, source: DockerError) -> Self {
         Self::Docker {
             action: action.into(),
@@ -195,6 +214,13 @@ impl ContainerSpec {
                     source: Some(mount.source.to_string_lossy().into_owned()),
                     typ: Some(MountType::BIND),
                     read_only: Some(true),
+                    ..Default::default()
+                }))
+                // Sin `source` Docker crea un volumen anónimo, que se va con el contenedor.
+                .chain(SHARED_DIRS.iter().map(|dir| Mount {
+                    target: Some((*dir).to_owned()),
+                    typ: Some(MountType::VOLUME),
+                    read_only: Some(false),
                     ..Default::default()
                 }))
                 .collect(),
@@ -388,6 +414,80 @@ impl Engine {
         Ok(ImageStatus::Pulled)
     }
 
+    /// Si la imagen ya está en el PC.
+    pub async fn has_image(&self, image: &str) -> Result<bool, ExecError> {
+        match self
+            .docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(DockerError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(false),
+            Err(error) => Err(ExecError::docker(format!("inspect image `{image}`"), error)),
+        }
+    }
+
+    /// Construye la imagen `tag` con el `dockerfile` de la carpeta `context` del host. Los
+    /// enlaces simbólicos del contexto van como enlaces, sin seguirlos, igual que en
+    /// [`JobContainer::copy_dir`]. La salida del constructor llega por `on_line`.
+    pub async fn build_image(
+        &self,
+        context: &Path,
+        dockerfile: &str,
+        tag: &str,
+        mut on_line: impl FnMut(OutputLine),
+    ) -> Result<(), ExecError> {
+        let build_error = |message: String| ExecError::Build {
+            image: tag.to_owned(),
+            message,
+        };
+        let source = context.to_path_buf();
+        let archive = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut builder = tar::Builder::new(Vec::new());
+            builder.follow_symlinks(false);
+            builder.append_dir_all(".", &source)?;
+            builder.into_inner()
+        })
+        .await
+        .map_err(|error| build_error(error.to_string()))?
+        .map_err(|error| build_error(format!("cannot read `{}`: {error}", context.display())))?;
+        let labels = HashMap::from([(MANAGED_LABEL, "true")]);
+        let options = BuildImageOptionsBuilder::default()
+            .dockerfile(dockerfile)
+            .t(tag)
+            .rm(true)
+            .forcerm(true)
+            .labels(&labels)
+            .build();
+        let mut progress = self
+            .docker
+            .build_image(options, None, Some(body_full(archive.into())));
+        let mut lines = LineSplitter::default();
+        while let Some(item) = progress.next().await {
+            let info = match item {
+                Ok(info) => info,
+                Err(DockerError::DockerStreamError { error }) => return Err(build_error(error)),
+                Err(error) => return Err(build_error(error.to_string())),
+            };
+            if let Some(detail) = info.error_detail {
+                lines.finish(&mut on_line);
+                return Err(build_error(
+                    detail.message.unwrap_or_else(|| "unknown error".to_owned()),
+                ));
+            }
+            if let Some(text) = info.stream {
+                lines.push(OutputStream::Stdout, text.as_bytes(), &mut on_line);
+            }
+        }
+        lines.finish(&mut on_line);
+        Ok(())
+    }
+
     /// Crea y arranca el contenedor del job. Si falla el arranque, lo borra antes de devolver
     /// el error: nunca queda un contenedor a medias.
     pub async fn start(&self, spec: &ContainerSpec) -> Result<JobContainer, ExecError> {
@@ -408,6 +508,9 @@ impl Engine {
             id: created.id,
             name,
             removed: false,
+            limits: spec.limits,
+            job: spec.job.clone(),
+            built_images: Default::default(),
         };
         if let Err(error) = self
             .docker
@@ -448,11 +551,45 @@ impl Engine {
             if !is_orphan(&labels, own_pid, process_alive) {
                 continue;
             }
-            force_remove(&self.docker, &id).await?;
+            remove_tree(&self.docker, &id).await?;
             removed += 1;
         }
         Ok(removed)
     }
+}
+
+/// Borra los contenedores de acciones que cuelgan de `parent`; con `slot`, solo los de ese paso.
+async fn remove_children(
+    docker: &Docker,
+    parent: &str,
+    slot: Option<usize>,
+) -> Result<(), ExecError> {
+    let mut labels = vec![format!("{PARENT_LABEL}={parent}")];
+    if let Some(slot) = slot {
+        labels.push(format!("{SLOT_LABEL}={slot}"));
+    }
+    let filters = HashMap::from([("label", labels)]);
+    let options = ListContainersOptionsBuilder::default()
+        .all(true)
+        .filters(&filters)
+        .build();
+    let children = docker
+        .list_containers(Some(options))
+        .await
+        .map_err(|error| ExecError::docker("list action containers", error))?;
+    for child in children {
+        if let Some(id) = child.id {
+            force_remove(docker, &id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Borra un contenedor y antes los de las acciones que cuelgan de él: mientras vivan, sus
+/// volúmenes compartidos siguen en uso y no se podrían borrar.
+async fn remove_tree(docker: &Docker, id: &str) -> Result<(), ExecError> {
+    remove_children(docker, id, None).await?;
+    force_remove(docker, id).await
 }
 
 async fn force_remove(docker: &Docker, id: &str) -> Result<(), ExecError> {
@@ -461,11 +598,16 @@ async fn force_remove(docker: &Docker, id: &str) -> Result<(), ExecError> {
         .v(true)
         .build();
     match docker.remove_container(id, Some(options)).await {
-        // Ya no existe: el objetivo (que no quede) está cumplido.
+        // Ya no existe, o ya lo está borrando otro (el `Drop` de un paso cortado mientras
+        // `kill_step` lo mata): el objetivo, que no quede, está cumplido.
         Ok(())
         | Err(DockerError::DockerResponseServerError {
             status_code: 404, ..
         }) => Ok(()),
+        Err(DockerError::DockerResponseServerError {
+            status_code: 409,
+            message,
+        }) if message.contains("already in progress") => Ok(()),
         Err(error) => Err(ExecError::docker(format!("remove container `{id}`"), error)),
     }
 }
@@ -478,6 +620,12 @@ pub struct JobContainer {
     id: String,
     name: String,
     removed: bool,
+    /// Los mismos límites valen para los contenedores de las acciones de Docker del job.
+    limits: ResourceLimits,
+    job: String,
+    /// Imágenes de acciones locales ya construidas en este job: el `post` de una acción usa la
+    /// imagen de su paso en vez de construirla otra vez.
+    built_images: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl JobContainer {
@@ -508,10 +656,37 @@ impl JobContainer {
         .await
     }
 
-    /// Para el contenedor y lo borra junto con sus volúmenes anónimos.
+    /// Para el contenedor y lo borra junto con sus volúmenes anónimos y los contenedores de
+    /// acciones que sigan colgando de él.
     pub async fn remove(mut self) -> Result<(), ExecError> {
         self.removed = true;
-        force_remove(&self.docker, &self.id).await
+        remove_tree(&self.docker, &self.id).await
+    }
+
+    /// Mata y borra el contenedor de acción del paso del hueco `slot`, si sigue ahí.
+    pub async fn remove_step_containers(&self, slot: usize) -> Result<(), ExecError> {
+        remove_children(&self.docker, &self.id, Some(slot)).await
+    }
+
+    /// Si la imagen `tag` ya se construyó en este job.
+    pub fn was_built(&self, tag: &str) -> bool {
+        self.built_images
+            .lock()
+            .is_ok_and(|built| built.contains(tag))
+    }
+
+    /// Apunta que la imagen `tag` ya está construida para el resto del job.
+    pub fn mark_built(&self, tag: &str) {
+        if let Ok(mut built) = self.built_images.lock() {
+            built.insert(tag.to_owned());
+        }
+    }
+
+    /// Conexión con el mismo demonio, para preparar imágenes de los pasos.
+    pub fn engine(&self) -> Engine {
+        Engine {
+            docker: self.docker.clone(),
+        }
     }
 }
 
@@ -626,6 +801,160 @@ impl JobContainer {
             .find_map(|entry| entry.strip_prefix("PATH=").map(str::to_owned)))
     }
 
+    /// Corre una acción de Docker en un contenedor hermano del job: ve las mismas carpetas
+    /// (workspace, acciones, [`SHARED_DIRS`]) y comparte su red, con los mismos límites y sin
+    /// privilegios. Devuelve su código de salida; su salida llega línea a línea a `on_line`. El
+    /// contenedor se borra siempre al acabar (si se suelta el futuro, en segundo plano).
+    pub async fn run_action(
+        &self,
+        request: &ActionContainerRequest<'_>,
+        mut on_line: impl FnMut(OutputLine),
+    ) -> Result<i64, ExecError> {
+        let body = self.action_body(request)?;
+        let name = format!("{}-step{}", self.name, request.slot);
+        let options = CreateContainerOptionsBuilder::default().name(&name).build();
+        let created = self
+            .docker
+            .create_container(Some(options), body)
+            .await
+            .map_err(|error| {
+                ExecError::docker(format!("create container for `{}`", request.image), error)
+            })?;
+        let action = JobContainer {
+            docker: self.docker.clone(),
+            id: created.id,
+            name,
+            removed: false,
+            limits: self.limits,
+            job: self.job.clone(),
+            built_images: Default::default(),
+        };
+        let exit_code = action.run_to_end(&mut on_line).await;
+        let removed = action.remove().await;
+        let exit_code = exit_code?;
+        removed?;
+        Ok(exit_code)
+    }
+
+    fn action_body(
+        &self,
+        request: &ActionContainerRequest<'_>,
+    ) -> Result<ContainerCreateBody, ExecError> {
+        self.limits.validate()?;
+        let memory = i64::try_from(self.limits.memory_bytes)
+            .map_err(|_| ExecError::InvalidLimits("memory is too large".to_owned()))?;
+        let labels = HashMap::from([
+            (MANAGED_LABEL.to_owned(), "true".to_owned()),
+            (OWNER_PID_LABEL.to_owned(), std::process::id().to_string()),
+            (JOB_LABEL.to_owned(), self.job.clone()),
+            (PARENT_LABEL.to_owned(), self.id.clone()),
+            (SLOT_LABEL.to_owned(), request.slot.to_string()),
+        ]);
+        let host_config = HostConfig {
+            privileged: Some(false),
+            security_opt: Some(vec!["no-new-privileges".to_owned()]),
+            nano_cpus: Some(i64::from(self.limits.cpu_millis) * 1_000_000),
+            memory: Some(memory),
+            memory_swap: Some(memory),
+            pids_limit: Some(i64::from(self.limits.pids)),
+            init: Some(true),
+            auto_remove: Some(false),
+            // Hereda los montajes ya comprobados del job (con su modo, así que el código de las
+            // acciones sigue siendo de solo lectura) y nada más: ni socket ni carpetas nuevas.
+            volumes_from: Some(vec![self.id.clone()]),
+            // Misma red que el job, como en GitHub: lo que escuche un paso en `localhost` lo
+            // ve la acción.
+            network_mode: Some(format!("container:{}", self.id)),
+            ..Default::default()
+        };
+        Ok(ContainerCreateBody {
+            image: Some(request.image.to_owned()),
+            entrypoint: request
+                .entrypoint
+                .filter(|entrypoint| !entrypoint.is_empty())
+                .map(|entrypoint| vec![entrypoint.to_owned()]),
+            cmd: (!request.args.is_empty()).then(|| request.args.to_vec()),
+            env: Some(
+                request
+                    .env
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect(),
+            ),
+            working_dir: Some(WORKSPACE_DIR.to_owned()),
+            labels: Some(labels),
+            host_config: Some(host_config),
+            tty: Some(false),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            ..Default::default()
+        })
+    }
+
+    /// Arranca un contenedor ya creado, sigue su salida y espera su código de salida. Si no
+    /// arranca (un `entrypoint` que no existe), lo dice por la salida de error y vuelve 127,
+    /// como `docker run`: es un fallo del paso, no del runner.
+    async fn run_to_end(&self, on_line: &mut impl FnMut(OutputLine)) -> Result<i64, ExecError> {
+        if let Err(error) = self
+            .docker
+            .start_container(
+                &self.id,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+        {
+            return match error {
+                DockerError::DockerResponseServerError {
+                    status_code: 400..=500,
+                    message,
+                } => {
+                    on_line(OutputLine {
+                        stream: OutputStream::Stderr,
+                        text: format!("docker could not start the action container: {message}"),
+                    });
+                    Ok(127)
+                }
+                error => Err(ExecError::docker(format!("start `{}`", self.name), error)),
+            };
+        }
+        let options = LogsOptionsBuilder::default()
+            .follow(true)
+            .stdout(true)
+            .stderr(true)
+            .build();
+        let mut output = self.docker.logs(&self.id, Some(options));
+        let mut lines = LineSplitter::default();
+        while let Some(chunk) = output.next().await {
+            let chunk = chunk.map_err(|error| {
+                ExecError::docker(format!("read output of `{}`", self.name), error)
+            })?;
+            match chunk {
+                LogOutput::StdOut { message } | LogOutput::Console { message } => {
+                    lines.push(OutputStream::Stdout, &message, on_line);
+                }
+                LogOutput::StdErr { message } => {
+                    lines.push(OutputStream::Stderr, &message, on_line);
+                }
+                LogOutput::StdIn { .. } => {}
+            }
+        }
+        lines.finish(on_line);
+        let mut waited = self.docker.wait_container(
+            &self.id,
+            None::<bollard::query_parameters::WaitContainerOptions>,
+        );
+        match waited.next().await {
+            Some(Ok(response)) => Ok(response.status_code),
+            // bollard convierte un código distinto de 0 en este error.
+            Some(Err(DockerError::DockerContainerWaitError { code, .. })) => Ok(code),
+            Some(Err(error)) => Err(ExecError::docker(
+                format!("wait for `{}`", self.name),
+                error,
+            )),
+            None => Err(ExecError::MissingExitCode(self.name.clone())),
+        }
+    }
+
     /// Ejecuta una orden dentro del contenedor y devuelve su código de salida. La salida llega
     /// línea a línea a `on_line` mientras se produce.
     pub async fn exec(
@@ -716,6 +1045,17 @@ pub struct FileToWrite<'a> {
     pub path: &'a str,
     pub contents: &'a [u8],
     pub mode: u32,
+}
+
+/// Un contenedor de acción para [`JobContainer::run_action`].
+#[derive(Debug, Clone, Copy)]
+pub struct ActionContainerRequest<'a> {
+    pub image: &'a str,
+    pub entrypoint: Option<&'a str>,
+    pub args: &'a [String],
+    pub env: &'a [(String, String)],
+    /// Hueco del paso, para poder matarlo con [`JobContainer::remove_step_containers`].
+    pub slot: usize,
 }
 
 /// Una orden para [`JobContainer::exec`].
@@ -853,7 +1193,7 @@ impl Drop for JobContainer {
             let docker = self.docker.clone();
             let id = std::mem::take(&mut self.id);
             runtime.spawn(async move {
-                let _cleanup = force_remove(&docker, &id).await;
+                let _cleanup = remove_tree(&docker, &id).await;
             });
         }
     }
@@ -881,9 +1221,15 @@ mod tests {
         assert_eq!(host.auto_remove, Some(false));
         assert_eq!(host.binds, None);
         let mounts = host.mounts.expect("mounts");
-        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts.len(), 1 + SHARED_DIRS.len());
         assert_eq!(mounts[0].source.as_deref(), Some("/home/juan/repo"));
         assert_eq!(mounts[0].target.as_deref(), Some(WORKSPACE_DIR));
+        // Las carpetas compartidas con las acciones de Docker van en volúmenes anónimos.
+        for (mount, dir) in mounts[1..].iter().zip(SHARED_DIRS) {
+            assert_eq!(mount.typ, Some(MountType::VOLUME));
+            assert_eq!(mount.source, None);
+            assert_eq!(mount.target.as_deref(), Some(dir));
+        }
         let labels = body.labels.expect("labels");
         assert_eq!(labels[MANAGED_LABEL], "true");
         assert_eq!(labels[OWNER_PID_LABEL], "4242");
@@ -933,7 +1279,7 @@ mod tests {
             .host_config
             .and_then(|host| host.mounts)
             .expect("mounts");
-        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts.len(), 2 + SHARED_DIRS.len());
         assert_eq!(mounts[0].read_only, Some(false));
         assert_eq!(mounts[1].read_only, Some(true));
         assert_eq!(
