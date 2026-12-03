@@ -28,18 +28,18 @@ kill_tree() {
 [ -n "$pid" ] && kill_tree "$pid"
 exit 0"#;
 
-fn pid_path(index: usize) -> String {
-    format!("{RUNNER_TEMP_DIR}/step-{index}.pid")
+fn pid_path(slot: usize) -> String {
+    format!("{RUNNER_TEMP_DIR}/step-{slot}.pid")
 }
 
-/// Mata lo que quede vivo del paso `index` (por tiempo agotado o cancelación). Si el paso ya
-/// terminó no hace nada.
-pub async fn kill_step(container: &JobContainer, index: usize) -> Result<(), ExecError> {
+/// Mata lo que quede vivo del paso del hueco `slot` (ver [`crate::StepPhase::slot`]) por tiempo
+/// agotado o cancelación. Si el paso ya terminó no hace nada.
+pub async fn kill_step(container: &JobContainer, slot: usize) -> Result<(), ExecError> {
     let argv = [
         "sh".to_owned(),
         "-c".to_owned(),
         KILL_TREE.to_owned(),
-        pid_path(index),
+        pid_path(slot),
     ];
     container
         .exec(
@@ -93,7 +93,7 @@ pub async fn prepare_job_files(container: &JobContainer, run: &RunInfo) -> Resul
     container.write_file(EVENT_PATH, &event, 0o644).await
 }
 
-/// Escribe el script del paso y sus ficheros de comandos vacíos, lo lanza con su shell y lee
+/// Escribe el script del paso (si es un `run`) y sus ficheros de comandos vacíos, lo lanza y lee
 /// después lo que dejó. `on_entry` recibe el log procesado en directo; entero vuelve también en
 /// el resultado. `masker` es del job: las máscaras de este paso valen para los siguientes.
 pub async fn run_step(
@@ -112,6 +112,9 @@ pub async fn run_step(
         on_entry(&entry);
         log.push(entry);
     };
+    for message in &step.messages {
+        push(message.clone(), &mut log);
+    }
 
     // Docker daría un error de `chdir` poco claro; GitHub falla el paso diciendo qué directorio
     // falta, y eso es lo que se reproduce.
@@ -149,13 +152,17 @@ pub async fn run_step(
 
     let command_paths: Vec<String> = FileCommand::ALL
         .iter()
-        .map(|command| command.path(step.index))
+        .map(|command| command.path(step.slot))
         .collect();
-    let mut files = vec![FileToWrite {
-        path: &step.script_path,
-        contents: step.script.as_bytes(),
-        mode: 0o755,
-    }];
+    let mut files: Vec<FileToWrite<'_>> = step
+        .script
+        .iter()
+        .map(|script| FileToWrite {
+            path: &script.path,
+            contents: script.contents.as_bytes(),
+            mode: 0o755,
+        })
+        .collect();
     // Escribibles por cualquiera: si un paso cambia de usuario con `sudo -u`, tiene que poder
     // seguir usando `GITHUB_ENV` y compañía.
     files.extend(command_paths.iter().map(|path| FileToWrite {
@@ -169,7 +176,7 @@ pub async fn run_step(
         "sh".to_owned(),
         "-c".to_owned(),
         PID_WRAPPER.to_owned(),
-        pid_path(step.index),
+        pid_path(step.slot),
     ];
     argv.extend(step.argv.iter().cloned());
     let mut processor = CommandProcessor::new(masker);
@@ -190,7 +197,7 @@ pub async fn run_step(
 
     // Se leen aunque el paso haya fallado: lo escrito antes del fallo vale, como en GitHub.
     let written = container
-        .read_dir_files(&FileCommand::dir(step.index), FILE_COMMANDS_READ_LIMIT)
+        .read_dir_files(&FileCommand::dir(step.slot), FILE_COMMANDS_READ_LIMIT)
         .await?;
     let (file_commands, errors) = FileCommands::parse(&written);
     for error in errors {

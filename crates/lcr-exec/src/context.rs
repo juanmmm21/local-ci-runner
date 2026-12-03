@@ -12,15 +12,17 @@ use lcr_workflow::expr::{
 };
 use lcr_workflow::matrix::Combination;
 use lcr_workflow::{
-    BoolOrExpr, Defaults, Env, Job, JobBody, NumberOrExpr, Step, StepAction, Workflow,
+    ActionManifest, ActionRef, ActionRuns, BoolOrExpr, Defaults, Env, Job, JobBody, NodeAction,
+    NumberOrExpr, Step, StepAction, Workflow,
 };
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 
 use crate::actions::ResolvedAction;
-use crate::container::WORKSPACE_DIR;
+use crate::container::{ReadOnlyMount, WORKSPACE_DIR};
 use crate::file_commands::{FileCommand, FileCommands, PrependPath};
 use crate::shell::ShellCommand;
+use crate::workflow_commands::{Annotation, AnnotationLevel, LogEntry};
 
 /// `RUNNER_TEMP` dentro del contenedor: scripts de los pasos y ficheros de comandos. Vive en la
 /// capa del contenedor, no en el host, así que desaparece con él.
@@ -197,23 +199,98 @@ impl StepsState {
     }
 }
 
-/// Un paso `run` listo para lanzarse en el contenedor.
+/// Qué parte de un paso se ejecuta: las acciones de JavaScript pueden tener `pre` (al empezar
+/// el job) y `post` (al acabar, en orden inverso).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepPhase {
+    Pre,
+    Main,
+    Post,
+}
+
+impl StepPhase {
+    /// Hueco del paso en el contenedor (script, ficheros de comandos, PID): distinto para cada
+    /// paso y fase de un job de `step_count` pasos.
+    pub fn slot(self, index: usize, step_count: usize) -> usize {
+        match self {
+            StepPhase::Main => index,
+            StepPhase::Pre => step_count + index,
+            StepPhase::Post => 2 * step_count + index,
+        }
+    }
+
+    /// Nombre del paso en esta fase, como lo enseña GitHub (`Post Run actions/checkout@v4`).
+    pub fn step_name(self, name: &str) -> String {
+        match self {
+            StepPhase::Main => name.to_owned(),
+            StepPhase::Pre => format!("Pre {name}"),
+            StepPhase::Post => format!("Post {name}"),
+        }
+    }
+}
+
+/// El `node` de la imagen del job, con el que corren las acciones de JavaScript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRuntime {
+    /// Ruta absoluta dentro del contenedor: se fija al empezar el job para que un `setup-node`
+    /// posterior no cambie con qué Node corren las acciones, como en GitHub.
+    pub path: String,
+    /// Versión sin la `v` (`24.23.0`).
+    pub version: String,
+}
+
+impl NodeRuntime {
+    /// Lee la salida de `command -v node && node --version`: la ruta y la versión, una por línea.
+    pub fn parse(output: &str) -> Option<Self> {
+        let mut lines = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        let path = lines.next()?;
+        let version = lines.next()?.strip_prefix('v')?;
+        if !path.starts_with('/') {
+            return None;
+        }
+        let runtime = Self {
+            path: path.to_owned(),
+            version: version.to_owned(),
+        };
+        runtime.major().map(|_| runtime)
+    }
+
+    pub fn major(&self) -> Option<u32> {
+        self.version.split('.').next()?.parse().ok()
+    }
+}
+
+/// El script que ejecuta un paso `run`, con las `${{ }}` ya sustituidas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepScript {
+    /// Ruta dentro del contenedor.
+    pub path: String,
+    pub contents: String,
+}
+
+/// Un paso listo para lanzarse en el contenedor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedStep {
     pub index: usize,
+    pub phase: StepPhase,
+    /// Ver [`StepPhase::slot`].
+    pub slot: usize,
     /// Nombre que enseña GitHub (con las expresiones del `name` ya evaluadas).
     pub name: String,
-    /// `GITHUB_ACTION`: el `id` del paso o `__run`, `__run_2`…
+    /// `GITHUB_ACTION`: el `id` del paso o `__run`, `__actions_checkout`…
     pub action_id: String,
-    /// Script con las `${{ }}` ya sustituidas.
-    pub script: String,
-    /// Ruta del script dentro del contenedor.
-    pub script_path: String,
+    /// Script de un paso `run`; las acciones de JavaScript no llevan.
+    pub script: Option<StepScript>,
     pub argv: Vec<String>,
     /// Entorno completo: variables por defecto de GitHub más workflow → job → paso.
     pub env: Env,
     /// Directorio de trabajo dentro del contenedor.
     pub working_directory: String,
+    /// Avisos del runner sobre el paso antes de lanzarlo (entradas que la acción no espera…).
+    pub messages: Vec<LogEntry>,
 }
 
 /// Todo lo que comparten los pasos de un job: contextos fijos, entorno de workflow y job y
@@ -236,6 +313,8 @@ pub struct JobEnvironment {
     defaults: Defaults,
     /// Acción de cada paso `uses:` (por índice), o por qué no se pudo cargar.
     actions: IndexMap<usize, Result<ResolvedAction, String>>,
+    /// `node` de la imagen, si tiene.
+    node: Option<NodeRuntime>,
 }
 
 impl JobEnvironment {
@@ -330,6 +409,7 @@ impl JobEnvironment {
             image_path: None,
             defaults,
             actions: IndexMap::new(),
+            node: None,
         })
     }
 
@@ -340,6 +420,71 @@ impl JobEnvironment {
 
     pub fn action(&self, index: usize) -> Option<&Result<ResolvedAction, String>> {
         self.actions.get(&index)
+    }
+
+    /// El `node` de la imagen, buscado al arrancar el contenedor.
+    pub fn set_node(&mut self, node: Option<NodeRuntime>) {
+        self.node = node;
+    }
+
+    /// Si algún paso usa una acción de JavaScript ya cargada (las locales se cargan más tarde,
+    /// así que con un `uses: ./…` también hace falta saber qué `node` hay).
+    pub fn needs_node(&self) -> bool {
+        self.steps
+            .iter()
+            .enumerate()
+            .any(|(index, step)| match &step.action {
+                StepAction::Uses {
+                    reference: ActionRef::Local(_),
+                    ..
+                } => true,
+                StepAction::Uses { .. } => self.node_action(index).is_some(),
+                StepAction::Run(_) => false,
+            })
+    }
+
+    /// Si el paso `index` tiene la fase `phase`. Todos tienen la principal; `pre` y `post` solo
+    /// las acciones de JavaScript que los declaran, y `pre` solo si la acción es remota: las
+    /// locales no existen aún al empezar el job, y GitHub tampoco lo corre.
+    pub fn has_phase(&self, index: usize, phase: StepPhase) -> bool {
+        match phase {
+            StepPhase::Main => index < self.steps.len(),
+            StepPhase::Pre => matches!(
+                self.actions.get(&index),
+                Some(Ok(ResolvedAction::Manifest { sha: Some(_), manifest, .. }))
+                    if matches!(&manifest.runs, ActionRuns::Node(node) if node.pre.is_some())
+            ),
+            StepPhase::Post => self
+                .node_action(index)
+                .is_some_and(|(_, node)| node.post.is_some()),
+        }
+    }
+
+    /// Lo que hay que montar en el contenedor para que vea las acciones remotas ya cargadas, una
+    /// vez por commit.
+    pub fn action_mounts(&self) -> Vec<ReadOnlyMount> {
+        let mut mounts: Vec<ReadOnlyMount> = Vec::new();
+        for action in self.actions.values() {
+            if let Ok(ResolvedAction::Manifest {
+                mount: Some(mount), ..
+            }) = action
+                && !mounts.iter().any(|seen| seen.target == mount.target)
+            {
+                mounts.push(mount.clone());
+            }
+        }
+        mounts
+    }
+
+    /// La acción de JavaScript del paso `index`, si lo es y ya está cargada.
+    fn node_action(&self, index: usize) -> Option<(&ResolvedAction, &NodeAction)> {
+        match self.actions.get(&index) {
+            Some(Ok(action @ ResolvedAction::Manifest { manifest, .. })) => match &manifest.runs {
+                ActionRuns::Node(node) => Some((action, node)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// El `PATH` de la imagen (de [`crate::JobContainer::default_path`]); sin él se usa
@@ -371,12 +516,26 @@ impl JobEnvironment {
         &self.run
     }
 
-    /// Prepara el paso `index` con lo que se sabe de los anteriores y el estado del job.
+    /// Prepara la parte principal del paso `index`, sin estado guardado de un `pre`.
     pub fn prepare_step(
         &self,
         index: usize,
         steps: &StepsState,
         status: JobStatus,
+    ) -> Result<PreparedStep, StepError> {
+        self.prepare(index, StepPhase::Main, steps, status, &Env::new())
+    }
+
+    /// Prepara la fase `phase` del paso `index` con lo que se sabe de los anteriores y el estado
+    /// del job. `state` es lo que guardaron las fases anteriores del mismo paso (`save-state` o
+    /// `GITHUB_STATE`); llega a la acción como `STATE_<nombre>`.
+    pub fn prepare(
+        &self,
+        index: usize,
+        phase: StepPhase,
+        steps: &StepsState,
+        status: JobStatus,
+        state: &Env,
     ) -> Result<PreparedStep, StepError> {
         let job_id = &self.job.id;
         let step = self.steps.get(index).ok_or_else(|| StepError::NoSuchStep {
@@ -384,22 +543,49 @@ impl JobEnvironment {
             index,
         })?;
         let path = |field: &str| format!("jobs.{job_id}.steps[{index}].{field}");
-        let StepAction::Run(script) = &step.action else {
-            return Err(match self.actions.get(&index) {
-                Some(Ok(action)) => StepError::Unsupported {
-                    path: path("uses"),
-                    reason: format!("{}, which lcr does not run yet", action.describe()),
-                },
-                Some(Err(message)) => StepError::Action {
-                    path: path("uses"),
-                    message: message.clone(),
-                },
-                None => StepError::Unsupported {
-                    path: path("uses"),
-                    reason: "actions (`uses:`) are not run yet".to_owned(),
-                },
-            });
+        let (node_action, with) = match &step.action {
+            StepAction::Run(_) => (None, None),
+            StepAction::Uses { with, .. } => match self.actions.get(&index) {
+                Some(Ok(action @ ResolvedAction::Manifest { manifest, .. })) => {
+                    match &manifest.runs {
+                        ActionRuns::Node(node) => (Some((action, &**manifest, node)), Some(with)),
+                        _ => {
+                            return Err(StepError::Unsupported {
+                                path: path("uses"),
+                                reason: format!(
+                                    "{}, which lcr does not run yet",
+                                    action.describe()
+                                ),
+                            });
+                        }
+                    }
+                }
+                Some(Ok(action)) => {
+                    return Err(StepError::Unsupported {
+                        path: path("uses"),
+                        reason: format!("{}, which lcr does not run yet", action.describe()),
+                    });
+                }
+                Some(Err(message)) => {
+                    return Err(StepError::Action {
+                        path: path("uses"),
+                        message: message.clone(),
+                    });
+                }
+                None => {
+                    return Err(StepError::Unsupported {
+                        path: path("uses"),
+                        reason: "actions (`uses:`) are not run yet".to_owned(),
+                    });
+                }
+            },
         };
+        if phase != StepPhase::Main && !self.has_phase(index, phase) {
+            return Err(StepError::NoSuchStep {
+                job: job_id.clone(),
+                index,
+            });
+        }
 
         let action_id = self.action_id(index, step);
         let mut contexts = self.contexts.clone();
@@ -429,6 +615,71 @@ impl JobEnvironment {
             Some(name) => render(name, &eval).map_err(expr_error("name"))?,
             None => step.display_name(),
         };
+        let name = phase.step_name(&name);
+        let slot = phase.slot(index, self.steps.len());
+
+        if let (Some((action, manifest, node)), Some(with)) = (node_action, with) {
+            let runtime = self.node_runtime(action, node, &path("uses"))?;
+            let script = match phase {
+                StepPhase::Pre => node.pre.as_deref(),
+                StepPhase::Main => Some(node.main.as_str()),
+                StepPhase::Post => node.post.as_deref(),
+            }
+            .unwrap_or_default();
+            let ResolvedAction::Manifest { container_dir, .. } = action else {
+                return Err(StepError::NoSuchStep {
+                    job: job_id.clone(),
+                    index,
+                });
+            };
+            let mut messages = Vec::new();
+            let inputs = action_inputs(manifest, with, &eval, &path, &mut messages)?;
+            let mut process_env = self.process_env(&env, &action_id, slot);
+            for (key, value) in inputs {
+                process_env.insert(key, value);
+            }
+            for (key, value) in state {
+                process_env.insert(format!("STATE_{key}"), value.clone());
+            }
+            let (repository, git_ref) = match &step.action {
+                StepAction::Uses {
+                    reference:
+                        ActionRef::Remote {
+                            owner,
+                            repo,
+                            git_ref,
+                            ..
+                        },
+                    ..
+                } => (format!("{owner}/{repo}"), git_ref.clone()),
+                _ => (String::new(), String::new()),
+            };
+            process_env.insert("GITHUB_ACTION_PATH".to_owned(), container_dir.clone());
+            process_env.insert("GITHUB_ACTION_REPOSITORY".to_owned(), repository);
+            process_env.insert("GITHUB_ACTION_REF".to_owned(), git_ref);
+            return Ok(PreparedStep {
+                index,
+                phase,
+                slot,
+                name,
+                env: process_env,
+                action_id,
+                script: None,
+                argv: vec![
+                    runtime.path.clone(),
+                    format!("{container_dir}/{}", script.trim_start_matches("./")),
+                ],
+                working_directory: WORKSPACE_DIR.to_owned(),
+                messages,
+            });
+        }
+
+        let StepAction::Run(script) = &step.action else {
+            return Err(StepError::NoSuchStep {
+                job: job_id.clone(),
+                index,
+            });
+        };
         let script = render(script, &eval).map_err(expr_error("run"))?;
 
         let (shell, shell_path) = match &step.shell {
@@ -442,7 +693,7 @@ impl JobEnvironment {
             path: shell_path,
             reason: error.to_string(),
         })?;
-        let script_path = format!("{RUNNER_TEMP_DIR}/step-{index}{}", shell.extension());
+        let script_path = format!("{RUNNER_TEMP_DIR}/step-{slot}{}", shell.extension());
         let argv = shell.argv(&script_path);
 
         let working_directory = match step
@@ -459,13 +710,92 @@ impl JobEnvironment {
 
         Ok(PreparedStep {
             index,
+            phase,
+            slot,
             name,
-            env: self.process_env(&env, &action_id, index),
+            env: self.process_env(&env, &action_id, slot),
             action_id,
-            script,
-            script_path,
+            script: Some(StepScript {
+                path: script_path,
+                contents: script,
+            }),
             argv,
             working_directory,
+            messages: Vec::new(),
+        })
+    }
+
+    /// El `node` con el que corre una acción de JavaScript, o por qué no puede correr.
+    fn node_runtime(
+        &self,
+        action: &ResolvedAction,
+        node: &NodeAction,
+        path: &str,
+    ) -> Result<&NodeRuntime, StepError> {
+        let unsupported = |reason: String| StepError::Unsupported {
+            path: path.to_owned(),
+            reason,
+        };
+        let Some(runtime) = &self.node else {
+            return Err(unsupported(format!(
+                "{} and the job image has no `node` to run it",
+                action.describe()
+            )));
+        };
+        // GitHub ya corre las acciones `node12`/`node16`/`node20` con un Node más nuevo: basta con
+        // que el de la imagen no sea más viejo que el que pide la acción.
+        let wanted: u32 = node
+            .using
+            .trim_start_matches("node")
+            .parse()
+            .unwrap_or_default();
+        match runtime.major() {
+            Some(major) if major >= wanted => Ok(runtime),
+            _ => Err(unsupported(format!(
+                "{} and needs Node {wanted} or newer, but the job image has Node {}",
+                action.describe(),
+                runtime.version
+            ))),
+        }
+    }
+
+    /// Evalúa el `pre-if` o el `post-if` de la acción del paso `index` (por defecto `always()`)
+    /// o, en la fase principal, el `if:` del paso.
+    pub fn phase_condition(
+        &self,
+        index: usize,
+        phase: StepPhase,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<bool, StepError> {
+        let condition = match (phase, self.node_action(index)) {
+            (StepPhase::Main, _) => return self.step_condition(index, steps, status),
+            (StepPhase::Pre, Some((_, node))) => node.pre_if.as_deref(),
+            (StepPhase::Post, Some((_, node))) => node.post_if.as_deref(),
+            (_, None) => {
+                return Err(StepError::NoSuchStep {
+                    job: self.job.id.clone(),
+                    index,
+                });
+            }
+        };
+        let field = match phase {
+            StepPhase::Pre => "pre-if",
+            _ => "post-if",
+        };
+        let (_, contexts) = self.step_eval_contexts(index, steps, status)?;
+        let eval = EvalEnv {
+            status,
+            ..EvalEnv::new(&contexts)
+        };
+        evaluate_condition(Some(condition.unwrap_or("always()")), &eval).map_err(|source| {
+            StepError::Expr {
+                path: format!(
+                    "{} (runs.{field} of the action)",
+                    self.step_path(index, "uses")
+                ),
+                source,
+            }
         })
     }
 
@@ -622,28 +952,27 @@ impl JobEnvironment {
         Ok((step, contexts))
     }
 
-    /// `GITHUB_ACTION` de un paso `run`: su `id`, o `__run`, `__run_2`… por orden entre los que
-    /// no tienen.
+    /// `GITHUB_ACTION` de un paso: su `id` o, sin él, un nombre que sale de lo que ejecuta
+    /// (`__run`, `__actions_checkout`, `__self` para las locales), con `_2`, `_3`… si se repite.
     fn action_id(&self, index: usize, step: &Step) -> String {
         if let Some(id) = &step.id {
             return id.clone();
         }
-        let unnamed_before = self.steps[..index]
+        let base = default_action_id(step);
+        let same_before = self.steps[..index]
             .iter()
-            .filter(|previous| {
-                previous.id.is_none() && matches!(previous.action, StepAction::Run(_))
-            })
+            .filter(|previous| previous.id.is_none() && default_action_id(previous) == base)
             .count();
-        if unnamed_before == 0 {
-            "__run".to_owned()
+        if same_before == 0 {
+            base
         } else {
-            format!("__run_{}", unnamed_before + 1)
+            format!("{base}_{}", same_before + 1)
         }
     }
 
     /// Entorno del proceso. `CI` se puede pisar; las `GITHUB_*` y `RUNNER_*` por defecto no, como
     /// en GitHub, así que van después del entorno del usuario.
-    fn process_env(&self, user_env: &Env, action_id: &str, index: usize) -> Env {
+    fn process_env(&self, user_env: &Env, action_id: &str, slot: usize) -> Env {
         let mut env = Env::new();
         env.insert("CI".to_owned(), "true".to_owned());
         for (key, value) in user_env {
@@ -659,7 +988,7 @@ impl JobEnvironment {
             env.insert("PATH".to_owned(), self.prepend_path.apply(&base));
         }
         for command in FileCommand::ALL {
-            env.insert(command.env_var().to_owned(), command.path(index));
+            env.insert(command.env_var().to_owned(), command.path(slot));
         }
         let run = &self.run;
         let defaults = [
@@ -697,6 +1026,95 @@ impl JobEnvironment {
         }
         env
     }
+}
+
+/// Nombre de `GITHUB_ACTION` de un paso sin `id`, antes de numerar los repetidos.
+fn default_action_id(step: &Step) -> String {
+    match &step.action {
+        StepAction::Run(_) => "__run".to_owned(),
+        StepAction::Uses { reference, .. } => {
+            let raw = match reference {
+                ActionRef::Remote { owner, repo, .. } => format!("{owner}_{repo}"),
+                ActionRef::Local(_) => "self".to_owned(),
+                ActionRef::Docker(image) => format!("docker_{image}"),
+            };
+            let cleaned: String = raw
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            format!("__{cleaned}")
+        }
+    }
+}
+
+/// Las entradas de una acción como variables `INPUT_<NOMBRE>`: lo de `with:` o, si no, el
+/// `default` del manifiesto, las dos evaluadas con los contextos del paso. Como GitHub, las
+/// entradas de `with:` que la acción no declara se pasan igual con un aviso.
+fn action_inputs(
+    manifest: &ActionManifest,
+    with: &IndexMap<String, String>,
+    eval: &EvalEnv<'_>,
+    path: &impl Fn(&str) -> String,
+    messages: &mut Vec<LogEntry>,
+) -> Result<Env, StepError> {
+    let mut inputs = Env::new();
+    let mut unexpected = Vec::new();
+    for (key, value) in with {
+        let rendered = render(value, eval).map_err(|source| StepError::Expr {
+            path: path(&format!("with.{key}")),
+            source,
+        })?;
+        match manifest
+            .inputs
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            Some((name, input)) => {
+                if let Some(message) = &input.deprecation_message {
+                    messages.push(warning(format!(
+                        "Input '{name}' has been deprecated with message: {message}"
+                    )));
+                }
+            }
+            None => unexpected.push(format!("'{key}'")),
+        }
+        inputs.insert(input_variable(key), rendered);
+    }
+    for (name, input) in &manifest.inputs {
+        let variable = input_variable(name);
+        if inputs.contains_key(&variable) {
+            continue;
+        }
+        if let Some(default) = &input.default {
+            let rendered = render(default, eval).map_err(|source| StepError::Expr {
+                path: format!("{} (default of input `{name}`)", path("uses")),
+                source,
+            })?;
+            inputs.insert(variable, rendered);
+        }
+    }
+    if !unexpected.is_empty() {
+        let valid: Vec<String> = manifest
+            .inputs
+            .keys()
+            .map(|name| format!("'{name}'"))
+            .collect();
+        messages.push(warning(format!(
+            "Unexpected input(s) {}, valid inputs are [{}]",
+            unexpected.join(", "),
+            valid.join(", ")
+        )));
+    }
+    Ok(inputs)
+}
+
+/// `INPUT_<NOMBRE>` con el nombre en mayúsculas y los espacios como `_`, como `@actions/core`.
+fn input_variable(name: &str) -> String {
+    format!("INPUT_{}", name.replace(' ', "_").to_ascii_uppercase())
+}
+
+fn warning(text: String) -> LogEntry {
+    LogEntry::Annotation(Annotation::runner(AnnotationLevel::Warning, text))
 }
 
 /// Evalúa un `continue-on-error`.
@@ -957,6 +1375,13 @@ mod tests {
             .expect("prepared step")
     }
 
+    fn script(step: &PreparedStep) -> &str {
+        step.script
+            .as_ref()
+            .map(|script| script.contents.as_str())
+            .expect("a run step has a script")
+    }
+
     const LAYERED: &str = r#"
 on: push
 env:
@@ -989,7 +1414,7 @@ jobs:
         assert_eq!(first.env["FROM_JOB"], "job");
         let second = prepare(&env, 1);
         assert_eq!(second.env["LEVEL"], "job");
-        assert_eq!(second.script, "echo job main");
+        assert_eq!(script(&second), "echo job main");
     }
 
     #[test]
@@ -1063,7 +1488,7 @@ jobs:
         });
 
         let second = prepare(&env, 1);
-        assert_eq!(second.script, "echo multi\nline");
+        assert_eq!(script(&second), "echo multi\nline");
         // `GITHUB_ENV` pisa al workflow; el `env` del paso pisa a `GITHUB_ENV`.
         assert_eq!(second.env["LEVEL"], "step");
         assert_eq!(second.env["JOB_ONLY"], "job");
@@ -1118,7 +1543,10 @@ jobs:
         let env = job_env(yaml, "build");
         let first = prepare(&env, 0);
         assert_eq!(first.argv[0], "bash");
-        assert_eq!(first.script_path, format!("{RUNNER_TEMP_DIR}/step-0.sh"));
+        assert_eq!(
+            first.script.as_ref().map(|script| script.path.as_str()),
+            Some(format!("{RUNNER_TEMP_DIR}/step-0.sh").as_str())
+        );
         assert_eq!(first.working_directory, format!("{WORKSPACE_DIR}/app"));
         let second = prepare(&env, 1);
         assert_eq!(
@@ -1171,7 +1599,7 @@ jobs:
         let step = env
             .prepare_step(0, &steps, JobStatus::Failure)
             .expect("prepared");
-        assert_eq!(step.script, "echo 3.13 1/2 failure 1.2 failure Linux .");
+        assert_eq!(script(&step), "echo 3.13 1/2 failure 1.2 failure Linux .");
     }
 
     #[test]
@@ -1197,7 +1625,7 @@ jobs:
         run.event = json!({"inputs": {"level": "debug"}});
         let env = JobEnvironment::new(&workflow, "go", None, &run, &IndexMap::new())
             .expect("job environment");
-        assert_eq!(prepare(&env, 0).script, "echo debug false true");
+        assert_eq!(script(&prepare(&env, 0)), "echo debug false true");
     }
 
     #[test]
@@ -1233,6 +1661,30 @@ jobs:
         ));
     }
 
+    fn node_action(written: &str, sha: Option<&str>, manifest: &str) -> ResolvedAction {
+        let container_dir = match sha {
+            Some(sha) => format!("/github/actions/actions/checkout/{sha}"),
+            None => format!("{WORKSPACE_DIR}/local"),
+        };
+        ResolvedAction::Manifest {
+            written: written.to_owned(),
+            sha: sha.map(str::to_owned),
+            dir: std::path::PathBuf::from("/cache/checkout"),
+            container_dir,
+            mount: None,
+            manifest: Box::new(lcr_workflow::parse_action(manifest).expect("action")),
+        }
+    }
+
+    const SHA: &str = "11bd71901bbe5b1630ceea73d27597364c9af683";
+
+    fn node(version: &str) -> NodeRuntime {
+        NodeRuntime {
+            path: "/opt/node/bin/node".to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
     #[test]
     fn uses_steps_say_what_their_action_is() {
         let yaml = r#"
@@ -1244,39 +1696,225 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./missing
       - uses: docker://alpine:3
+      - uses: actions/checkout@v4
 "#;
         let mut env = job_env(yaml, "build");
-        let manifest =
-            lcr_workflow::parse_action("runs:\n  using: node20\n  main: a.js\n").expect("action");
-        env.set_action(
-            0,
-            Ok(ResolvedAction::Manifest {
-                written: "actions/checkout@v4".to_owned(),
-                sha: Some("11bd71901bbe5b1630ceea73d27597364c9af683".to_owned()),
-                dir: std::path::PathBuf::from("/cache/checkout"),
-                manifest: Box::new(manifest),
-            }),
+        let checkout = node_action(
+            "actions/checkout@v4",
+            Some(SHA),
+            "runs:\n  using: node20\n  main: a.js\n",
         );
+        env.set_action(0, Ok(checkout.clone()));
         env.set_action(1, Err("can't find `action.yml`".to_owned()));
         env.set_action(2, Ok(ResolvedAction::DockerImage("alpine:3".to_owned())));
-        let error = |index| {
+        env.set_action(3, Ok(checkout));
+        let error = |env: &JobEnvironment, index| {
             env.prepare_step(index, &StepsState::default(), JobStatus::Success)
-                .expect_err("actions are not run yet")
+                .expect_err("cannot run")
         };
         assert_eq!(
-            error(0).to_string(),
+            error(&env, 0).to_string(),
             "jobs.build.steps[0].uses: `actions/checkout@v4` (11bd719) is a JavaScript action \
-             (node20), which lcr does not run yet"
+             (node20) and the job image has no `node` to run it"
         );
-        assert!(matches!(error(0), StepError::Unsupported { .. }));
+        assert!(matches!(error(&env, 0), StepError::Unsupported { .. }));
         assert_eq!(
-            error(1),
+            error(&env, 1),
             StepError::Action {
                 path: "jobs.build.steps[1].uses".to_owned(),
                 message: "can't find `action.yml`".to_owned()
             }
         );
-        assert!(error(2).to_string().contains("Docker container action"));
+        assert!(
+            error(&env, 2)
+                .to_string()
+                .contains("Docker container action")
+        );
+
+        env.set_node(Some(node("18.20.1")));
+        assert!(
+            error(&env, 0)
+                .to_string()
+                .ends_with("needs Node 20 or newer, but the job image has Node 18.20.1")
+        );
+        env.set_node(Some(node("24.23.0")));
+        assert_eq!(prepare(&env, 0).action_id, "__actions_checkout");
+        assert_eq!(prepare(&env, 3).action_id, "__actions_checkout_2");
+    }
+
+    const NODE_WORKFLOW: &str = r#"
+on: push
+env:
+  INPUT_FROM_ENV: kept
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo first
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ format('{0}', 2) }}
+          Old Input: yes
+          extra: 1
+        env:
+          STEP: on
+      - uses: ./local
+"#;
+
+    const CHECKOUT: &str = r#"
+inputs:
+  token:
+    default: ${{ github.repository }}-token
+  fetch-depth:
+    default: "1"
+  old input:
+    deprecationMessage: use fetch-depth
+  ref:
+    description: no default
+runs:
+  using: node20
+  main: dist/index.js
+  pre: ./dist/pre.js
+  post: dist/post.js
+  post-if: success()
+"#;
+
+    #[test]
+    fn javascript_actions_run_with_inputs_and_action_variables() {
+        let mut env = job_env(NODE_WORKFLOW, "build");
+        env.set_node(Some(node("24.23.0")));
+        env.set_action(
+            1,
+            Ok(node_action("actions/checkout@v4", Some(SHA), CHECKOUT)),
+        );
+        let step = prepare(&env, 1);
+        let dir = format!("/github/actions/actions/checkout/{SHA}");
+        assert_eq!(step.name, "Check out");
+        assert_eq!(step.script, None);
+        assert_eq!(
+            step.argv,
+            [
+                "/opt/node/bin/node".to_owned(),
+                format!("{dir}/dist/index.js")
+            ]
+        );
+        assert_eq!(step.working_directory, WORKSPACE_DIR);
+        assert_eq!(step.action_id, "__actions_checkout");
+        assert_eq!(step.env["INPUT_FETCH-DEPTH"], "2");
+        assert_eq!(step.env["INPUT_TOKEN"], "juanmmm21/local-ci-runner-token");
+        assert_eq!(step.env["INPUT_OLD_INPUT"], "yes");
+        assert_eq!(step.env["INPUT_EXTRA"], "1");
+        assert!(!step.env.contains_key("INPUT_REF"));
+        assert_eq!(step.env["INPUT_FROM_ENV"], "kept");
+        assert_eq!(step.env["STEP"], "on");
+        assert_eq!(step.env["GITHUB_ACTION_PATH"], dir);
+        assert_eq!(step.env["GITHUB_ACTION_REPOSITORY"], "actions/checkout");
+        assert_eq!(step.env["GITHUB_ACTION_REF"], "v4");
+        let messages: Vec<String> = step
+            .messages
+            .iter()
+            .map(|entry| match entry {
+                LogEntry::Annotation(annotation) => annotation.message.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Input 'old input' has been deprecated with message: use fetch-depth",
+                "Unexpected input(s) 'extra', valid inputs are ['token', 'fetch-depth', \
+                 'old input', 'ref']"
+            ]
+        );
+    }
+
+    #[test]
+    fn pre_and_post_get_their_own_slot_name_and_state() {
+        let mut env = job_env(NODE_WORKFLOW, "build");
+        env.set_node(Some(node("24.23.0")));
+        env.set_action(
+            1,
+            Ok(node_action("actions/checkout@v4", Some(SHA), CHECKOUT)),
+        );
+        env.set_action(
+            2,
+            Ok(node_action(
+                "./local",
+                None,
+                &CHECKOUT.replace("  pre: ./dist/pre.js\n", ""),
+            )),
+        );
+        assert!(env.has_phase(1, StepPhase::Pre));
+        assert!(env.has_phase(1, StepPhase::Post));
+        assert!(!env.has_phase(0, StepPhase::Post));
+        // Las locales no tienen `pre` aunque lo declaren: no existen al empezar el job.
+        assert!(!env.has_phase(2, StepPhase::Pre));
+        assert!(env.has_phase(2, StepPhase::Post));
+
+        let state = Env::from_iter([("isPost".to_owned(), "true".to_owned())]);
+        let prepare_phase = |phase| {
+            env.prepare(1, phase, &StepsState::default(), JobStatus::Success, &state)
+                .expect("prepared")
+        };
+        let pre = prepare_phase(StepPhase::Pre);
+        let post = prepare_phase(StepPhase::Post);
+        assert_eq!(pre.name, "Pre Check out");
+        assert_eq!(post.name, "Post Check out");
+        assert!(pre.argv[1].ends_with("/dist/pre.js") && !pre.argv[1].contains("/./"));
+        assert!(post.argv[1].ends_with("/dist/post.js"));
+        assert_eq!((pre.slot, post.slot), (4, 7));
+        assert_eq!(post.env["STATE_isPost"], "true");
+        assert_eq!(
+            post.env["GITHUB_OUTPUT"],
+            "/github/runner_temp/_runner_file_commands/7/output"
+        );
+        assert!(matches!(
+            env.prepare(
+                0,
+                StepPhase::Post,
+                &StepsState::default(),
+                JobStatus::Success,
+                &state
+            ),
+            Err(StepError::NoSuchStep { .. })
+        ));
+
+        let condition = |phase, status| {
+            env.phase_condition(1, phase, &StepsState::default(), status)
+                .expect("condition")
+        };
+        // `pre-if` no está: `always()`. `post-if: success()`.
+        assert!(condition(StepPhase::Pre, JobStatus::Failure));
+        assert!(condition(StepPhase::Post, JobStatus::Success));
+        assert!(!condition(StepPhase::Post, JobStatus::Failure));
+    }
+
+    #[test]
+    fn node_runtime_is_read_from_the_probe_output() {
+        let runtime = NodeRuntime::parse("/usr/bin/node\nv24.23.0\n").expect("node");
+        assert_eq!(runtime.path, "/usr/bin/node");
+        assert_eq!(runtime.major(), Some(24));
+        assert_eq!(NodeRuntime::parse(""), None);
+        assert_eq!(NodeRuntime::parse("node\nv24.0.0"), None);
+        assert_eq!(NodeRuntime::parse("/usr/bin/node\nnot a version"), None);
+    }
+
+    #[test]
+    fn needs_node_only_with_javascript_or_local_actions() {
+        let mut env = job_env(NODE_WORKFLOW, "build");
+        let docker_only = job_env(
+            "on: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: x\n",
+            "b",
+        );
+        assert!(!docker_only.needs_node());
+        // El paso local basta para necesitarlo.
+        assert!(env.needs_node());
+        env.set_action(
+            1,
+            Ok(node_action("actions/checkout@v4", Some(SHA), CHECKOUT)),
+        );
+        assert!(env.needs_node());
     }
 
     #[test]

@@ -17,15 +17,15 @@ pub mod workflow_commands;
 
 pub use actions::{
     ActionError, ActionStore, FetchedRepo, MAX_ACTION_ARCHIVE_BYTES, Resolution, ResolvedAction,
-    load_action, short_sha,
+    container_action_root, load_action, short_sha,
 };
 pub use container::{
-    ContainerSpec, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus, JobContainer,
-    OutputLine, OutputStream, ResourceLimits, WORKSPACE_DIR,
+    ACTIONS_DIR, ContainerSpec, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus,
+    JobContainer, OutputLine, OutputStream, ReadOnlyMount, ResourceLimits, WORKSPACE_DIR,
 };
 pub use context::{
-    DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, PreparedStep, RunInfo, StepConclusion,
-    StepError, StepRecord, StepsState,
+    DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep, RunInfo,
+    StepConclusion, StepError, StepPhase, StepRecord, StepScript, StepsState,
 };
 pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};
