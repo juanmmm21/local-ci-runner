@@ -208,6 +208,8 @@ jobs:
       - continue-on-error: true
         uses: ./.github/actions/missing
       - uses: docker://alpine:3
+        with:
+          args: echo "from docker"
 "#;
 
 /// Las acciones locales se leen al llegar a su paso: aquí las crea el paso anterior.
@@ -222,14 +224,14 @@ async fn local_actions_are_read_when_their_step_runs() {
             (Success, Success),
             (Success, Success),
             (Failure, Success),
-            (Failure, Failure),
+            (Success, Success),
         ]
     );
     assert_eq!(texts(&result, 1), ["Run echo hi", "", "hi"]);
     assert_eq!(result.steps[1].unsupported, None);
     assert_eq!(result.steps[2].unsupported, None);
     assert!(texts(&result, 2)[0].contains("can't find `action.yml`"));
-    assert!(texts(&result, 3)[0].contains("`docker://alpine:3` is a Docker container action"));
+    assert_eq!(texts(&result, 3), ["from docker"]);
 }
 
 const GREET_ACTION: &str = r#"
@@ -716,4 +718,235 @@ jobs:
     let result = run(yaml, "skipped", CancelToken::never()).await;
     assert_eq!(result.conclusion, JobConclusion::Skipped);
     assert!(result.steps.is_empty());
+}
+
+const DOCKER_ACTIONS: &str = r#"
+on: push
+env:
+  FROM_WORKFLOW: w
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "STAGE=before" >> "$GITHUB_ENV"
+      - id: built
+        uses: ./.github/actions/report
+        with:
+          who: juan
+        env:
+          STEP_ENV: from-the-step
+      - run: |
+          echo "output=${{ steps.built.outputs.said }} stage=$STAGE"
+          cat docker-wrote.txt
+      - uses: docker://alpine:3
+        with:
+          entrypoint: /bin/sh
+          args: -c "cat $HOME/marker; test -s $GITHUB_EVENT_PATH && echo event-ok; echo \"a b\" > spaced.txt"
+      - run: cat spaced.txt
+      - continue-on-error: true
+        uses: docker://alpine:3
+        with:
+          args: sh -c "echo failing; exit 3"
+      - timeout-minutes: 0.05
+        uses: docker://alpine:3
+        with:
+          args: sleep 60
+      - if: always()
+        run: echo "after the timeout"
+"#;
+
+const REPORT_ACTION: &str = r#"
+inputs:
+  who:
+    required: true
+  greeting:
+    default: hello
+runs:
+  using: docker
+  image: Dockerfile
+  env:
+    GREETING: ${{ inputs.greeting }}
+  args:
+    - ${{ inputs.who }}
+    - two words
+  post-entrypoint: /post.sh
+"#;
+
+const REPORT_DOCKERFILE: &str = "FROM alpine:3\nCOPY entry.sh post.sh /\nRUN chmod +x /post.sh\nENTRYPOINT [\"/bin/sh\", \"/entry.sh\"]\n";
+
+const REPORT_ENTRY: &str = r#"echo "args: $1|$2|$#"
+echo "inputs: $INPUT_WHO $INPUT_GREETING $GREETING"
+echo "env: $FROM_WORKFLOW $STAGE $STEP_ENV"
+echo "where: $(pwd) $HOME $GITHUB_ACTION_REPOSITORY."
+echo "said=$GREETING $1" >> "$GITHUB_OUTPUT"
+echo "STAGE=after" >> "$GITHUB_ENV"
+echo "started=yes" >> "$GITHUB_STATE"
+echo "written by the action" > docker-wrote.txt
+echo "home shared" > "$HOME/marker"
+"#;
+
+const REPORT_POST: &str = "#!/bin/sh\necho \"post with state $STATE_started\"\n";
+
+/// Acciones de Docker en su propio contenedor: una local construida desde su `Dockerfile`, con
+/// entradas, `args`, `env`, salidas, `GITHUB_ENV`, estado y `post-entrypoint`; `docker://` con
+/// `entrypoint` y `args` de `with:`; el workspace, el evento y `HOME` compartidos; un fallo
+/// tolerado y un `timeout-minutes` que mata el contenedor. Al acabar no queda ninguno.
+#[tokio::test]
+#[ignore = "needs Docker and pulls alpine:3"]
+async fn docker_actions_run_in_their_own_container() {
+    let started = Instant::now();
+    let result = run_with_files(
+        TEST_IMAGE,
+        DOCKER_ACTIONS,
+        "docker-actions",
+        &[
+            (".github/actions/report/action.yml", REPORT_ACTION),
+            (".github/actions/report/Dockerfile", REPORT_DOCKERFILE),
+            (".github/actions/report/entry.sh", REPORT_ENTRY),
+            (".github/actions/report/post.sh", REPORT_POST),
+        ],
+        CancelToken::never(),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(60));
+    use StepConclusion::{Failure, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Success, Success),
+            (Success, Success),
+            (Success, Success),
+            (Success, Success),
+            (Success, Success),
+            (Failure, Success),
+            (Failure, Failure),
+            (Success, Success),
+            (Success, Success),
+        ],
+        "{:#?}",
+        result
+            .steps
+            .iter()
+            .map(|step| (&step.name, &step.log))
+            .collect::<Vec<_>>()
+    );
+    let report = texts(&result, 1);
+    assert!(
+        report
+            .iter()
+            .any(|line| line.starts_with("Build container for action use: 'Dockerfile'")),
+        "{report:?}"
+    );
+    for expected in [
+        "args: juan|two words|2",
+        "inputs: juan hello hello",
+        "env: w before from-the-step",
+        "where: /github/workspace /github/home .",
+    ] {
+        assert!(
+            report.contains(&expected.to_owned()),
+            "{expected}: {report:?}"
+        );
+    }
+    assert_eq!(
+        texts(&result, 2),
+        ["output=hello juan stage=after", "written by the action"]
+    );
+    assert_eq!(texts(&result, 3), ["home shared", "event-ok"]);
+    assert_eq!(texts(&result, 4), ["a b"]);
+    assert_eq!(
+        texts(&result, 5),
+        ["failing", "process completed with exit code 3"]
+    );
+    assert!(texts(&result, 6).contains(&"the step has timed out after 0.05 minutes".to_owned()));
+    assert_eq!(texts(&result, 7), ["after the timeout"]);
+    assert_eq!(result.steps[8].name, "Post Run ./.github/actions/report");
+    // La imagen local se construye una vez por job: el `post` usa la del paso.
+    let post: Vec<String> = result.steps[8]
+        .log
+        .iter()
+        .filter_map(|entry| match entry {
+            LogEntry::Output(line) => Some(line.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(post, ["post with state yes"]);
+
+    let docker = bollard::Docker::connect_with_defaults().expect("docker");
+    let filters = std::collections::HashMap::from([("label", vec!["lcr.job=docker-actions"])]);
+    let left = docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::default()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("list");
+    assert!(left.is_empty(), "containers left behind: {left:?}");
+}
+
+const HELLO_DOCKER: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - id: hello
+        uses: actions/hello-world-docker-action@v2
+        with:
+          who-to-greet: Juan
+      - run: test -n "${{ steps.hello.outputs.time }}" && echo "greeted at some time"
+"#;
+
+/// La acción de Docker de ejemplo de GitHub, tal cual: su imagen se construye en el «Set up job»
+/// desde el `Dockerfile` del commit, recibe la entrada por `args` y deja su salida en
+/// `GITHUB_OUTPUT`.
+#[tokio::test]
+#[ignore = "needs Docker and network access to GitHub and Docker Hub"]
+async fn real_hello_world_docker_action_runs() {
+    let result = run(HELLO_DOCKER, "hello-docker", CancelToken::never()).await;
+    use StepConclusion::Success;
+    assert_eq!(outcomes(&result), [(Success, Success), (Success, Success)]);
+    assert!(
+        result.messages.iter().any(|entry| matches!(
+            entry,
+            LogEntry::Runner(text)
+                if text.contains("image `lcr-action:remote-")
+                    && text.ends_with("for `actions/hello-world-docker-action@v2`")
+        )),
+        "{:?}",
+        result.messages
+    );
+    // Ya construida en el «Set up job»: el paso no la vuelve a construir.
+    assert_eq!(texts(&result, 0), ["Hello Juan"]);
+    assert_eq!(texts(&result, 1), ["greeted at some time"]);
+}
+
+/// Una imagen de `docker://` que no existe hace fallar el «Set up job» diciendo cuál, sin llegar a
+/// arrancar el contenedor del job (como en GitHub).
+#[tokio::test]
+#[ignore = "needs Docker and network access to Docker Hub"]
+async fn a_missing_docker_image_fails_the_job_setup() {
+    let yaml = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "never"
+      - uses: docker://localhost:1/lcr-missing/image:nope
+"#;
+    let result = run(yaml, "missing-image", CancelToken::never()).await;
+    assert_eq!(result.conclusion, JobConclusion::Failure);
+    assert!(result.steps.is_empty());
+    assert!(
+        result.messages.iter().any(|entry| matches!(
+            entry,
+            LogEntry::Annotation(note)
+                if note.message.starts_with("could not pull the image of `docker://localhost:1/lcr-missing/image:nope`")
+        )),
+        "{:?}",
+        result.messages
+    );
 }
