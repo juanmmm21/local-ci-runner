@@ -1,8 +1,12 @@
 //! Ejecución de un paso `run` ya preparado dentro del contenedor del job: ficheros de comandos,
 //! comandos de flujo en el log y enmascarado.
 
-use crate::container::{ExecError, ExecRequest, FileToWrite, JobContainer};
+use crate::container::{
+    ActionContainerRequest, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus, JobContainer,
+    OutputLine,
+};
 use crate::context::{EVENT_PATH, PreparedStep, RUNNER_TEMP_DIR, RunInfo};
+use crate::docker_action::DockerStepImage;
 use crate::file_commands::{FileCommand, FileCommands};
 use crate::workflow_commands::{Annotation, AnnotationLevel, CommandProcessor, LogEntry, Masker};
 
@@ -33,8 +37,10 @@ fn pid_path(slot: usize) -> String {
 }
 
 /// Mata lo que quede vivo del paso del hueco `slot` (ver [`crate::StepPhase::slot`]) por tiempo
-/// agotado o cancelación. Si el paso ya terminó no hace nada.
+/// agotado o cancelación: su árbol de procesos o, si es una acción de Docker, su contenedor. Si
+/// el paso ya terminó no hace nada.
 pub async fn kill_step(container: &JobContainer, slot: usize) -> Result<(), ExecError> {
+    container.remove_step_containers(slot).await?;
     let argv = [
         "sh".to_owned(),
         "-c".to_owned(),
@@ -83,6 +89,40 @@ impl StepRun {
     }
 }
 
+/// Deja lista la imagen de una acción de Docker: la baja si es de un registro y no está, o la
+/// construye desde su `Dockerfile` (salvo que sea de una acción remota y ya esté construida).
+/// La salida de la construcción llega por `on_line`.
+pub async fn prepare_step_image(
+    engine: &Engine,
+    image: &DockerStepImage,
+    on_line: impl FnMut(OutputLine),
+) -> Result<ImageStatus, ExecError> {
+    match image {
+        DockerStepImage::Registry(image) => engine.ensure_image(image).await,
+        DockerStepImage::Build {
+            context,
+            dockerfile,
+            tag,
+            reuse,
+        } => {
+            if *reuse && engine.has_image(tag).await? {
+                return Ok(ImageStatus::Present);
+            }
+            engine
+                .build_image(context, dockerfile, tag, on_line)
+                .await?;
+            Ok(ImageStatus::Pulled)
+        }
+    }
+}
+
+fn masked(masker: &Masker, line: OutputLine) -> OutputLine {
+    OutputLine {
+        stream: line.stream,
+        text: masker.mask(&line.text),
+    }
+}
+
 /// Deja en el contenedor lo que un job espera encontrar antes del primer paso (el JSON del
 /// evento en `GITHUB_EVENT_PATH`).
 pub async fn prepare_job_files(container: &JobContainer, run: &RunInfo) -> Result<(), ExecError> {
@@ -117,7 +157,7 @@ pub async fn run_step(
     }
 
     // Docker daría un error de `chdir` poco claro; GitHub falla el paso diciendo qué directorio
-    // falta, y eso es lo que se reproduce.
+    // falta, y eso es lo que se reproduce. Las acciones de Docker corren siempre en el workspace.
     let check = [
         "test".to_owned(),
         "-d".to_owned(),
@@ -133,7 +173,7 @@ pub async fn run_step(
             |_| {},
         )
         .await?;
-    if exists != 0 {
+    if exists != 0 && step.docker.is_none() {
         let message = format!(
             "working directory `{}` does not exist",
             masker.mask(&step.working_directory)
@@ -172,28 +212,104 @@ pub async fn run_step(
     }));
     container.write_files(&files).await?;
 
-    let mut argv = vec![
-        "sh".to_owned(),
-        "-c".to_owned(),
-        PID_WRAPPER.to_owned(),
-        pid_path(step.slot),
-    ];
-    argv.extend(step.argv.iter().cloned());
+    if let Some(docker) = &step.docker {
+        let engine = container.engine();
+        let ready = match &docker.image {
+            DockerStepImage::Build { tag, reuse, .. } => {
+                container.was_built(tag) || (*reuse && engine.has_image(tag).await?)
+            }
+            DockerStepImage::Registry(_) => false,
+        };
+        let prepared = if ready {
+            Ok(ImageStatus::Present)
+        } else if let DockerStepImage::Build {
+            dockerfile, tag, ..
+        } = &docker.image
+        {
+            push(
+                LogEntry::GroupStart(format!("Build container for action use: '{dockerfile}'")),
+                &mut log,
+            );
+            let mut build_log = Vec::new();
+            let built =
+                prepare_step_image(&engine, &docker.image, |line| build_log.push(line)).await;
+            for line in build_log {
+                push(LogEntry::Output(masked(masker, line)), &mut log);
+            }
+            push(LogEntry::GroupEnd, &mut log);
+            if built.is_ok() {
+                container.mark_built(tag);
+            }
+            built.map(|_| ImageStatus::Present)
+        } else {
+            prepare_step_image(&engine, &docker.image, |_| {}).await
+        };
+        match prepared {
+            Ok(ImageStatus::Pulled) => push(
+                LogEntry::Runner(format!("pulled image `{}`", docker.image.reference())),
+                &mut log,
+            ),
+            Ok(ImageStatus::Present) => {}
+            Err(error) if error.is_image_error() => {
+                push(
+                    LogEntry::Annotation(Annotation::runner(
+                        AnnotationLevel::Error,
+                        masker.mask(&error.to_string()),
+                    )),
+                    &mut log,
+                );
+                return Ok(StepRun {
+                    exit_code: 1,
+                    log,
+                    commands: FileCommands::default(),
+                    command_failed: false,
+                });
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
     let mut processor = CommandProcessor::new(masker);
-    let exit_code = container
-        .exec(
-            &ExecRequest {
-                argv: &argv,
-                env: &env,
-                working_dir: &step.working_directory,
-            },
-            |line| {
-                for entry in processor.process(line) {
-                    push(entry, &mut log);
-                }
-            },
-        )
-        .await?;
+    let mut on_line = |line: OutputLine| {
+        for entry in processor.process(line) {
+            push(entry, &mut log);
+        }
+    };
+    let exit_code = match &step.docker {
+        Some(docker) => {
+            container
+                .run_action(
+                    &ActionContainerRequest {
+                        image: docker.image.reference(),
+                        entrypoint: docker.entrypoint.as_deref(),
+                        args: &docker.args,
+                        env: &env,
+                        slot: step.slot,
+                    },
+                    &mut on_line,
+                )
+                .await?
+        }
+        None => {
+            let mut argv = vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                PID_WRAPPER.to_owned(),
+                pid_path(step.slot),
+            ];
+            argv.extend(step.argv.iter().cloned());
+            container
+                .exec(
+                    &ExecRequest {
+                        argv: &argv,
+                        env: &env,
+                        working_dir: &step.working_directory,
+                    },
+                    &mut on_line,
+                )
+                .await?
+        }
+    };
 
     // Se leen aunque el paso haya fallado: lo escrito antes del fallo vale, como en GitHub.
     let written = container

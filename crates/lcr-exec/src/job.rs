@@ -15,12 +15,15 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::actions::{ActionStore, Resolution, ResolvedAction, short_sha};
-use crate::container::{ContainerSpec, Engine, ExecError, ExecRequest, JobContainer, OutputStream};
+use crate::container::{
+    ContainerSpec, Engine, ExecError, ExecRequest, ImageStatus, JobContainer, OutputStream,
+};
 use crate::context::{
     JobEnvironment, MAX_COMPOSITE_DEPTH, NodeRuntime, StepConclusion, StepError, StepPhase,
     StepRecord, StepsState,
 };
-use crate::step::{StepRun, kill_step, prepare_job_files, run_step};
+use crate::docker_action::DockerStepImage;
+use crate::step::{StepRun, kill_step, prepare_job_files, prepare_step_image, run_step};
 use crate::workflow_commands::{Annotation, AnnotationLevel, LogEntry, Masker};
 use lcr_workflow::Env;
 
@@ -219,6 +222,42 @@ pub async fn run_job(
             continue_on_error,
             messages: setup_messages,
         });
+    }
+    for (written, image) in job.docker_images() {
+        let action = match &image {
+            DockerStepImage::Registry(_) => "pull",
+            DockerStepImage::Build { .. } => "build",
+        };
+        match prepare_step_image(engine, &image, |_| {}).await {
+            Ok(status) => {
+                let done = match (&image, status) {
+                    (DockerStepImage::Registry(_), ImageStatus::Present) => "using image",
+                    (DockerStepImage::Registry(_), ImageStatus::Pulled) => "pulled image",
+                    (DockerStepImage::Build { .. }, ImageStatus::Present) => "using built image",
+                    (DockerStepImage::Build { .. }, ImageStatus::Pulled) => "built image",
+                };
+                let entry =
+                    LogEntry::Runner(format!("{done} `{}` for `{written}`", image.reference()));
+                on_event(JobEvent::JobLog(&entry));
+                setup_messages.push(entry);
+            }
+            Err(error) if error.is_image_error() => {
+                job_message(
+                    &mut setup_messages,
+                    &mut on_event,
+                    AnnotationLevel::Error,
+                    format!("could not {action} the image of `{written}`: {error}"),
+                );
+                return Ok(JobResult {
+                    conclusion: JobConclusion::Failure,
+                    steps: Vec::new(),
+                    outputs: IndexMap::new(),
+                    continue_on_error,
+                    messages: setup_messages,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     // El código de las acciones remotas se ve de solo lectura: una acción no puede tocar la
     // caché que comparten todos los jobs.
