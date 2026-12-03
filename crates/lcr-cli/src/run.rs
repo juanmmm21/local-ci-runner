@@ -7,9 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use lcr_exec::{
-    Annotation, AnnotationLevel, CancelHandle, ContainerSpec, Engine, ImageMap, ImageStatus,
-    JobConclusion, JobEnvironment, JobEvent, JobResult, LogEntry, MatrixPosition, OutputStream,
-    RunInfo, StepConclusion, StepResult, run_job,
+    ActionStore, Annotation, AnnotationLevel, CancelHandle, ContainerSpec, Engine, ImageMap,
+    ImageStatus, JobConclusion, JobEnvironment, JobEvent, JobResult, LogEntry, MatrixPosition,
+    OutputStream, RunInfo, StepConclusion, StepResult, run_job,
 };
 use lcr_workflow::Workflow;
 use lcr_workflow::expr::{Contexts, ExprValue};
@@ -89,6 +89,9 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     let run = run_info(workflow, args, &workspace, checkout.as_ref(), &inputs);
 
     let planned = planned_jobs(job, &run, &inputs)?;
+    let actions_root = ActionStore::default_root()
+        .ok_or_else(|| "cannot find a cache directory for actions: set HOME".to_owned())?;
+    let actions = ActionStore::new(actions_root).map_err(|error| error.to_string())?;
     let engine = Engine::connect().await.map_err(|error| error.to_string())?;
     let orphans = engine
         .remove_orphans()
@@ -169,9 +172,16 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
 
         let started = Instant::now();
         let mut printer = Printer { debug: args.debug };
-        let result = run_job(&engine, &spec, &mut environment, token.clone(), |event| {
-            printer.event(event);
-        })
+        let result = run_job(
+            &engine,
+            &spec,
+            &actions,
+            &mut environment,
+            token.clone(),
+            |event| {
+                printer.event(event);
+            },
+        )
         .await;
         if let Some(copy) = copy {
             if let Err(error) = std::fs::remove_dir_all(&copy) {

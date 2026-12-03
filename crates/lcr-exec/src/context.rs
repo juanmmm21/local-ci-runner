@@ -17,6 +17,7 @@ use lcr_workflow::{
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 
+use crate::actions::ResolvedAction;
 use crate::container::WORKSPACE_DIR;
 use crate::file_commands::{FileCommand, FileCommands, PrependPath};
 use crate::shell::ShellCommand;
@@ -49,6 +50,9 @@ pub enum StepError {
     NoSuchStep { job: String, index: usize },
     #[error("{path}: must be a positive number of minutes, got `{value}`")]
     InvalidTimeout { path: String, value: String },
+    /// La acción de un `uses:` no se ha podido leer (no existe, su `action.yml` está mal…).
+    #[error("{path}: {message}")]
+    Action { path: String, message: String },
 }
 
 /// Datos de la ejecución que no dependen del job: lo que GitHub pone en el contexto `github`.
@@ -230,6 +234,8 @@ pub struct JobEnvironment {
     /// `PATH` de la imagen del contenedor, base para anteponer `GITHUB_PATH`.
     image_path: Option<String>,
     defaults: Defaults,
+    /// Acción de cada paso `uses:` (por índice), o por qué no se pudo cargar.
+    actions: IndexMap<usize, Result<ResolvedAction, String>>,
 }
 
 impl JobEnvironment {
@@ -323,7 +329,17 @@ impl JobEnvironment {
             prepend_path: PrependPath::default(),
             image_path: None,
             defaults,
+            actions: IndexMap::new(),
         })
+    }
+
+    /// Lo que ha dado cargar la acción del paso `index` (ver [`crate::ActionStore::resolve`]).
+    pub fn set_action(&mut self, index: usize, action: Result<ResolvedAction, String>) {
+        self.actions.insert(index, action);
+    }
+
+    pub fn action(&self, index: usize) -> Option<&Result<ResolvedAction, String>> {
+        self.actions.get(&index)
     }
 
     /// El `PATH` de la imagen (de [`crate::JobContainer::default_path`]); sin él se usa
@@ -369,9 +385,19 @@ impl JobEnvironment {
         })?;
         let path = |field: &str| format!("jobs.{job_id}.steps[{index}].{field}");
         let StepAction::Run(script) = &step.action else {
-            return Err(StepError::Unsupported {
-                path: path("uses"),
-                reason: "actions (`uses:`) are not run yet".to_owned(),
+            return Err(match self.actions.get(&index) {
+                Some(Ok(action)) => StepError::Unsupported {
+                    path: path("uses"),
+                    reason: format!("{}, which lcr does not run yet", action.describe()),
+                },
+                Some(Err(message)) => StepError::Action {
+                    path: path("uses"),
+                    message: message.clone(),
+                },
+                None => StepError::Unsupported {
+                    path: path("uses"),
+                    reason: "actions (`uses:`) are not run yet".to_owned(),
+                },
             });
         };
 
@@ -1205,6 +1231,52 @@ jobs:
             env.prepare_step(9, &StepsState::default(), JobStatus::Success),
             Err(StepError::NoSuchStep { index: 9, .. })
         ));
+    }
+
+    #[test]
+    fn uses_steps_say_what_their_action_is() {
+        let yaml = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./missing
+      - uses: docker://alpine:3
+"#;
+        let mut env = job_env(yaml, "build");
+        let manifest =
+            lcr_workflow::parse_action("runs:\n  using: node20\n  main: a.js\n").expect("action");
+        env.set_action(
+            0,
+            Ok(ResolvedAction::Manifest {
+                written: "actions/checkout@v4".to_owned(),
+                sha: Some("11bd71901bbe5b1630ceea73d27597364c9af683".to_owned()),
+                dir: std::path::PathBuf::from("/cache/checkout"),
+                manifest: Box::new(manifest),
+            }),
+        );
+        env.set_action(1, Err("can't find `action.yml`".to_owned()));
+        env.set_action(2, Ok(ResolvedAction::DockerImage("alpine:3".to_owned())));
+        let error = |index| {
+            env.prepare_step(index, &StepsState::default(), JobStatus::Success)
+                .expect_err("actions are not run yet")
+        };
+        assert_eq!(
+            error(0).to_string(),
+            "jobs.build.steps[0].uses: `actions/checkout@v4` (11bd719) is a JavaScript action \
+             (node20), which lcr does not run yet"
+        );
+        assert!(matches!(error(0), StepError::Unsupported { .. }));
+        assert_eq!(
+            error(1),
+            StepError::Action {
+                path: "jobs.build.steps[1].uses".to_owned(),
+                message: "can't find `action.yml`".to_owned()
+            }
+        );
+        assert!(error(2).to_string().contains("Docker container action"));
     }
 
     #[test]

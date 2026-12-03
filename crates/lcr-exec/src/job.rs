@@ -3,14 +3,17 @@
 //! borra siempre, acabe como acabe.
 
 use std::future::pending;
+use std::path::Path;
 use std::time::Duration;
 
 use indexmap::IndexMap;
 use lcr_workflow::expr::JobStatus;
+use lcr_workflow::{ActionRef, StepAction};
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
+use crate::actions::{ActionStore, Resolution, ResolvedAction, short_sha};
 use crate::container::{ContainerSpec, Engine, ExecError, JobContainer};
 use crate::context::{JobEnvironment, StepConclusion, StepError, StepRecord, StepsState};
 use crate::step::{StepRun, kill_step, prepare_job_files, run_step};
@@ -168,12 +171,15 @@ impl CancelToken {
 }
 
 /// Ejecuta un job entero en un contenedor nuevo de `spec` (la imagen ya tiene que estar; ver
-/// [`Engine::ensure_image`]). Los errores de un paso (un `if:` que no se evalúa, algo no
-/// soportado) hacen fallar el paso, como en GitHub; solo vuelve `Err` si falla Docker o un campo
-/// del propio job.
+/// [`Engine::ensure_image`]). Las acciones remotas de sus pasos se bajan con `actions` antes de
+/// arrancar el contenedor y, si alguna falla, el job falla sin correr nada, como el «Set up
+/// job» de GitHub; las locales (`./ruta`) se leen del workspace al llegar a su paso. Los errores
+/// de un paso (un `if:` que no se evalúa, algo no soportado) hacen fallar el paso, como en
+/// GitHub; solo vuelve `Err` si falla Docker o un campo del propio job.
 pub async fn run_job(
     engine: &Engine,
     spec: &ContainerSpec,
+    actions: &ActionStore,
     job: &mut JobEnvironment,
     cancel: CancelToken,
     mut on_event: impl FnMut(JobEvent<'_>),
@@ -189,8 +195,36 @@ pub async fn run_job(
         });
     }
     let timeout = job.job_timeout()?;
+    let mut setup_messages = Vec::new();
+    if !fetch_actions(
+        actions,
+        &spec.workspace,
+        job,
+        &mut setup_messages,
+        &mut on_event,
+    )
+    .await
+    {
+        return Ok(JobResult {
+            conclusion: JobConclusion::Failure,
+            steps: Vec::new(),
+            outputs: IndexMap::new(),
+            continue_on_error,
+            messages: setup_messages,
+        });
+    }
     let container = engine.start(spec).await?;
-    let result = drive(&container, job, timeout, cancel, &mut on_event).await;
+    let local = LocalActions {
+        store: actions,
+        workspace: &spec.workspace,
+    };
+    let result = drive(&container, job, timeout, cancel, local, &mut on_event)
+        .await
+        .map(|mut result| {
+            setup_messages.append(&mut result.messages);
+            result.messages = setup_messages;
+            result
+        });
     let returned = match spec.workspace_owner {
         Some((uid, gid)) => container.chown_workspace(uid, gid).await.map(Some),
         None => Ok(None),
@@ -215,6 +249,85 @@ pub async fn run_job(
     }
     result.continue_on_error = continue_on_error;
     Ok(result)
+}
+
+/// Baja las acciones remotas y anota las de `docker://` de todos los pasos. Devuelve `false` si
+/// alguna no se pudo cargar: el error ya va en `messages`.
+async fn fetch_actions(
+    store: &ActionStore,
+    workspace: &Path,
+    job: &mut JobEnvironment,
+    messages: &mut Vec<LogEntry>,
+    on_event: &mut impl FnMut(JobEvent<'_>),
+) -> bool {
+    let wanted: Vec<(usize, ActionRef)> = job
+        .steps()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| match &step.action {
+            StepAction::Uses { reference, .. } if !matches!(reference, ActionRef::Local(_)) => {
+                Some((index, reference.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    // Una misma acción en varios pasos se pide una sola vez.
+    let mut loaded: IndexMap<String, ResolvedAction> = IndexMap::new();
+    for (index, reference) in wanted {
+        let written = reference.as_written();
+        if let Some(action) = loaded.get(&written) {
+            job.set_action(index, Ok(action.clone()));
+            continue;
+        }
+        match store.resolve(&reference, workspace).await {
+            Ok((action, fetched)) => {
+                if let Some(fetched) = fetched {
+                    let sha = short_sha(&fetched.sha);
+                    let text = match (fetched.resolution, fetched.downloaded) {
+                        (_, true) => format!("downloaded action `{written}` ({sha})"),
+                        (Resolution::Stale, false) => String::new(),
+                        (_, false) => format!("using cached action `{written}` ({sha})"),
+                    };
+                    if fetched.resolution == Resolution::Stale {
+                        job_message(
+                            messages,
+                            on_event,
+                            AnnotationLevel::Warning,
+                            format!(
+                                "GitHub did not confirm the version of `{written}`; using the last known commit {sha}"
+                            ),
+                        );
+                    }
+                    if !text.is_empty() {
+                        let entry = LogEntry::Runner(text);
+                        on_event(JobEvent::JobLog(&entry));
+                        messages.push(entry);
+                    }
+                }
+                job.set_action(index, Ok(action.clone()));
+                loaded.insert(written, action);
+            }
+            Err(error) => {
+                let path = format!("jobs.{}.steps[{index}].uses", job.job().id);
+                job_message(
+                    messages,
+                    on_event,
+                    AnnotationLevel::Error,
+                    format!("{path}: {error}"),
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Con qué se leen las acciones locales (`./ruta`) al llegar a su paso: GitHub también las
+/// carga entonces, porque un paso anterior puede haberlas creado.
+#[derive(Clone, Copy)]
+struct LocalActions<'a> {
+    store: &'a ActionStore,
+    workspace: &'a Path,
 }
 
 /// Por qué se dejó de esperar a un paso.
@@ -244,6 +357,7 @@ async fn drive(
     job: &mut JobEnvironment,
     timeout: Duration,
     mut cancel: CancelToken,
+    local: LocalActions<'_>,
     on_event: &mut impl FnMut(JobEvent<'_>),
 ) -> Result<JobResult, JobError> {
     prepare_job_files(container, job.run()).await?;
@@ -309,6 +423,20 @@ async fn drive(
             match job.step_condition(index, &steps_state, status) {
                 Ok(false) => {}
                 Ok(true) => {
+                    if let StepAction::Uses {
+                        reference: reference @ ActionRef::Local(_),
+                        ..
+                    } = &job.steps()[index].action
+                    {
+                        let reference = reference.clone();
+                        let action = local
+                            .store
+                            .resolve(&reference, local.workspace)
+                            .await
+                            .map(|(action, _)| action)
+                            .map_err(|error| error.to_string());
+                        job.set_action(index, action);
+                    }
                     let interrupted = run_one(
                         container,
                         job,
