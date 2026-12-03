@@ -99,6 +99,22 @@ fn context_access_is_case_insensitive() {
 }
 
 #[test]
+fn forbidden_contexts_are_errors_not_empty_values() {
+    let mut contexts = contexts();
+    contexts.insert("secrets", ExprValue::from(json!({ "TOKEN": "x" })));
+    contexts.forbid("Secrets");
+    let env = EvalEnv::new(&contexts);
+    let expr = parse_expression("secrets.TOKEN").expect("parse");
+    assert_eq!(
+        evaluate(&expr, &env),
+        Err(ExprError::UnknownContext("secrets".to_owned()))
+    );
+    // Los demás siguen ahí.
+    let expr = parse_expression("github.event_name").expect("parse");
+    assert_eq!(evaluate(&expr, &env), Ok(ExprValue::string("push")));
+}
+
+#[test]
 fn object_filters() {
     assert_eq!(
         eval("github.event.issue.labels.*.name"),

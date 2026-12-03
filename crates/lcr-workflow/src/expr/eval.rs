@@ -17,6 +17,9 @@ const KNOWN_CONTEXTS: &[&str] = &[
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Contexts {
     values: IndexMap<String, ExprValue>,
+    /// Contextos que aquí no existen aunque sean de los conocidos (`secrets` dentro de una
+    /// acción compuesta): usarlos es un error, no un valor vacío.
+    forbidden: Vec<String>,
 }
 
 impl Contexts {
@@ -30,6 +33,21 @@ impl Contexts {
 
     pub fn get(&self, name: &str) -> Option<&ExprValue> {
         self.values.get(&name.to_lowercase())
+    }
+
+    /// Quita un contexto y hace que usarlo sea un error, como si no existiera.
+    pub fn forbid(&mut self, name: &str) {
+        let name = name.to_lowercase();
+        self.values.shift_remove(&name);
+        if !self.forbidden.contains(&name) {
+            self.forbidden.push(name);
+        }
+    }
+
+    fn is_forbidden(&self, name: &str) -> bool {
+        self.forbidden
+            .iter()
+            .any(|forbidden| forbidden == &name.to_lowercase())
     }
 }
 
@@ -88,6 +106,9 @@ fn eval_node(expr: &Expr, env: &EvalEnv<'_>) -> Result<Evaluated, ExprError> {
         Expr::Literal(value) => value.clone(),
         Expr::Context(name) => match env.contexts.get(name) {
             Some(value) => value.clone(),
+            None if env.contexts.is_forbidden(name) => {
+                return Err(ExprError::UnknownContext(name.clone()));
+            }
             None if KNOWN_CONTEXTS.contains(&name.as_str()) => ExprValue::Null,
             None => return Err(ExprError::UnknownContext(name.clone())),
         },
