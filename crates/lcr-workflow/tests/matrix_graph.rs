@@ -232,6 +232,10 @@ fn real_fixtures_have_valid_graphs() {
     let dir = format!("{}/../../tests/fixtures", env!("CARGO_MANIFEST_DIR"));
     for entry in std::fs::read_dir(&dir).expect("fixtures") {
         let path = entry.expect("entry").path();
+        // `tests/fixtures/actions/` guarda manifiestos de acciones, no workflows.
+        if !path.extension().is_some_and(|ext| ext == "yml") {
+            continue;
+        }
         let workflow =
             parse_workflow(&std::fs::read_to_string(&path).expect("read")).expect("parse");
         job_stages(&workflow).unwrap_or_else(|error| panic!("{}: {error}", path.display()));

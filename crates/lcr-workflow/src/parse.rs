@@ -462,7 +462,7 @@ fn parse_container(value: &Value, path: &str) -> Result<Container, WorkflowError
 
 // --- Pasos ------------------------------------------------------------------------------------
 
-fn parse_steps(value: &Value, path: &str) -> Result<Vec<Step>, WorkflowError> {
+pub(crate) fn parse_steps(value: &Value, path: &str) -> Result<Vec<Step>, WorkflowError> {
     let items = as_sequence(value, path)?;
     if items.is_empty() {
         return Err(invalid(path, "a job needs at least one step"));
@@ -638,11 +638,11 @@ fn opt_permissions(map: &Mapping, path: &str) -> Result<Option<Permissions>, Wor
     }
 }
 
-fn opt_env(map: &Mapping, key: &str, path: &str) -> Result<Env, WorkflowError> {
+pub(crate) fn opt_env(map: &Mapping, key: &str, path: &str) -> Result<Env, WorkflowError> {
     opt_string_map(map, key, path)
 }
 
-fn opt_string_map(
+pub(crate) fn opt_string_map(
     map: &Mapping,
     key: &str,
     path: &str,
@@ -664,7 +664,11 @@ fn string_map(map: &Mapping, path: &str) -> Result<IndexMap<String, String>, Wor
     Ok(result)
 }
 
-fn opt_string(map: &Mapping, key: &str, path: &str) -> Result<Option<String>, WorkflowError> {
+pub(crate) fn opt_string(
+    map: &Mapping,
+    key: &str,
+    path: &str,
+) -> Result<Option<String>, WorkflowError> {
     match get(map, key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => scalar_string(value, &join(path, key)).map(Some),
@@ -682,7 +686,7 @@ fn opt_string_list(
     }
 }
 
-fn string_or_list(value: &Value, path: &str) -> Result<Vec<String>, WorkflowError> {
+pub(crate) fn string_or_list(value: &Value, path: &str) -> Result<Vec<String>, WorkflowError> {
     match value {
         Value::Null => Ok(Vec::new()),
         Value::Sequence(items) => items
@@ -694,7 +698,7 @@ fn string_or_list(value: &Value, path: &str) -> Result<Vec<String>, WorkflowErro
     }
 }
 
-fn opt_bool_or_expr(
+pub(crate) fn opt_bool_or_expr(
     map: &Mapping,
     key: &str,
     path: &str,
@@ -732,7 +736,7 @@ fn opt_number_or_expr(
     }
 }
 
-fn as_bool(value: &Value, path: &str) -> Result<bool, WorkflowError> {
+pub(crate) fn as_bool(value: &Value, path: &str) -> Result<bool, WorkflowError> {
     match value {
         Value::Bool(flag) => Ok(*flag),
         _ => Err(invalid(path, "expected `true` or `false`")),
@@ -741,7 +745,7 @@ fn as_bool(value: &Value, path: &str) -> Result<bool, WorkflowError> {
 
 /// Convierte un escalar en el texto que vería Actions: los números y booleanos de YAML llegan a
 /// `env` y `with` como cadenas.
-fn scalar_string(value: &Value, path: &str) -> Result<String, WorkflowError> {
+pub(crate) fn scalar_string(value: &Value, path: &str) -> Result<String, WorkflowError> {
     match value {
         Value::String(text) => Ok(text.clone()),
         Value::Bool(flag) => Ok(flag.to_string()),
@@ -752,7 +756,7 @@ fn scalar_string(value: &Value, path: &str) -> Result<String, WorkflowError> {
     }
 }
 
-fn key_string(key: &Value, path: &str) -> Result<String, WorkflowError> {
+pub(crate) fn key_string(key: &Value, path: &str) -> Result<String, WorkflowError> {
     match key {
         Value::String(text) => Ok(text.clone()),
         Value::Bool(_) | Value::Number(_) => scalar_string(key, path),
@@ -769,7 +773,7 @@ fn to_json(value: &Value, path: &str) -> Result<JsonValue, WorkflowError> {
     })
 }
 
-fn as_mapping<'a>(value: &'a Value, path: &str) -> Result<&'a Mapping, WorkflowError> {
+pub(crate) fn as_mapping<'a>(value: &'a Value, path: &str) -> Result<&'a Mapping, WorkflowError> {
     match value {
         Value::Mapping(map) => Ok(map),
         _ => Err(invalid(
@@ -779,18 +783,21 @@ fn as_mapping<'a>(value: &'a Value, path: &str) -> Result<&'a Mapping, WorkflowE
     }
 }
 
-fn as_sequence<'a>(value: &'a Value, path: &str) -> Result<&'a Vec<Value>, WorkflowError> {
+pub(crate) fn as_sequence<'a>(
+    value: &'a Value,
+    path: &str,
+) -> Result<&'a Vec<Value>, WorkflowError> {
     match value {
         Value::Sequence(items) => Ok(items),
         _ => Err(invalid(path, "expected a list")),
     }
 }
 
-fn get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
+pub(crate) fn get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
     map.get(Value::String(key.to_owned()))
 }
 
-fn check_keys(map: &Mapping, allowed: &[&str], path: &str) -> Result<(), WorkflowError> {
+pub(crate) fn check_keys(map: &Mapping, allowed: &[&str], path: &str) -> Result<(), WorkflowError> {
     for key in map.keys() {
         let name = key_string(key, path)?;
         if !allowed.contains(&name.as_str()) {
@@ -809,7 +816,7 @@ fn is_valid_identifier(id: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn join(path: &str, key: &str) -> String {
+pub(crate) fn join(path: &str, key: &str) -> String {
     if path.is_empty() {
         key.to_owned()
     } else {
@@ -817,7 +824,7 @@ fn join(path: &str, key: &str) -> String {
     }
 }
 
-fn invalid(path: &str, message: &str) -> WorkflowError {
+pub(crate) fn invalid(path: &str, message: &str) -> WorkflowError {
     WorkflowError::Invalid {
         path: path.to_owned(),
         message: message.to_owned(),
