@@ -1,3 +1,6 @@
+mod checkout;
+mod run;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -39,6 +42,39 @@ enum Command {
         #[arg(long = "image", value_name = "LABEL=IMAGE")]
         images: Vec<String>,
     },
+    /// Run a job of a workflow in Docker on the local checkout, streaming its log.
+    ///
+    /// Each job gets a fresh copy of the checkout (the current commit plus uncommitted
+    /// changes, without ignored files), so the real one is never touched. A matrix job runs
+    /// every combination, one after another.
+    Run {
+        /// Workflow file.
+        file: PathBuf,
+        /// Id of the job to run (the key under `jobs:`).
+        #[arg(long)]
+        job: String,
+        /// Event that triggers the run.
+        #[arg(long, default_value = "push")]
+        event: String,
+        /// Git ref of the run (default: the checked-out branch).
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        /// Run jobs with LABEL on IMAGE instead of the default (repeatable).
+        #[arg(long = "image", value_name = "LABEL=IMAGE")]
+        images: Vec<String>,
+        /// Checkout to run on.
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Mount the workspace itself instead of a copy: steps can change your files.
+        #[arg(long)]
+        bind: bool,
+        /// Show `::debug::` messages.
+        #[arg(long)]
+        debug: bool,
+        /// `workflow_dispatch` input (repeatable).
+        #[arg(long = "input", value_name = "NAME=VALUE")]
+        inputs: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -51,6 +87,32 @@ fn main() -> ExitCode {
             git_ref,
             images,
         } => plan(&file, &event, &git_ref, &images),
+        Command::Run {
+            file,
+            job,
+            event,
+            git_ref,
+            images,
+            workspace,
+            bind,
+            debug,
+            inputs,
+        } => load(&file).and_then(|workflow| {
+            run::run(
+                &workflow,
+                &run::RunArgs {
+                    file,
+                    job,
+                    event,
+                    git_ref,
+                    images,
+                    workspace,
+                    bind,
+                    debug,
+                    inputs,
+                },
+            )
+        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
