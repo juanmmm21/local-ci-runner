@@ -162,7 +162,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             Some(server) => match server.grant(job_grant(&run)) {
                 Ok(access) => Some(access),
                 Err(error) => {
-                    println!("  [lcr] no cache for this job: {error}");
+                    println!("  [lcr] no cache or artifacts for this job: {error}");
                     None
                 }
             },
@@ -217,6 +217,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     }
 
     if let Some(server) = results {
+        print_artifacts(&server, run.run_id);
         if let Err(error) = server.shutdown().await {
             eprintln!("warning: {error}");
         }
@@ -228,24 +229,44 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     }
 }
 
+/// Los artefactos se quedan en disco como en GitHub (hasta que caducan): se dice dónde.
+fn print_artifacts(server: &ResultsServer, run_id: u64) {
+    match server.artifacts(run_id) {
+        Ok(artifacts) if artifacts.is_empty() => {}
+        Ok(artifacts) => {
+            println!(
+                "\nartifacts of this run in {}:",
+                server.artifacts_dir(run_id).display()
+            );
+            for artifact in artifacts {
+                println!(
+                    "  {}/archive  {} ({} bytes, {})",
+                    artifact.id, artifact.name, artifact.size_bytes, artifact.mime_type
+                );
+            }
+        }
+        Err(error) => eprintln!("warning: cannot list the artifacts of this run: {error}"),
+    }
+}
+
 /// Arranca el servicio de resultados (caché y artefactos, ADR 0007) en la pasarela de Docker. Si
 /// no se puede, los jobs corren igual y sus acciones de caché avisan de que no hay servicio.
 async fn start_results(engine: &Engine) -> Option<ResultsServer> {
     let Some(root) = results_root() else {
-        println!("[lcr] no cache service: cannot find a cache directory (set HOME)");
+        println!("[lcr] no cache or artifacts: cannot find a cache directory (set HOME)");
         return None;
     };
     let gateway = match engine.bridge_gateway().await {
         Ok(gateway) => gateway,
         Err(error) => {
-            println!("[lcr] no cache service: {error}");
+            println!("[lcr] no cache or artifacts: {error}");
             return None;
         }
     };
     match ResultsServer::start(gateway.into(), &root).await {
         Ok(server) => Some(server),
         Err(error) => {
-            println!("[lcr] no cache service: {error}");
+            println!("[lcr] no cache or artifacts: {error}");
             None
         }
     }
