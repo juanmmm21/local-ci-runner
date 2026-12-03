@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
 use lcr_exec::{
-    CancelHandle, CancelToken, ContainerSpec, Engine, JobConclusion, JobEnvironment, JobEvent,
-    JobResult, LogEntry, RunInfo, StepConclusion, run_job,
+    ActionStore, CancelHandle, CancelToken, ContainerSpec, Engine, JobConclusion, JobEnvironment,
+    JobEvent, JobResult, LogEntry, RunInfo, StepConclusion, run_job,
 };
 use lcr_workflow::parse_workflow;
 use serde_json::json;
@@ -50,11 +50,21 @@ async fn run(yaml: &str, name: &str, cancel: CancelToken) -> JobResult {
     spec.workspace_owner = Some((owner.uid(), owner.gid()));
     let mut live_entries = 0usize;
     let mut finished = 0usize;
-    let result = run_job(&engine, &spec, &mut job, cancel, |event| match event {
-        JobEvent::StepLog { .. } => live_entries += 1,
-        JobEvent::StepFinished(_) => finished += 1,
-        JobEvent::StepStarted { .. } | JobEvent::JobLog(_) => {}
-    })
+    // Caché compartida por todos los tests: cada acción se baja una sola vez.
+    let actions =
+        ActionStore::new(std::env::temp_dir().join("lcr-test-actions")).expect("action store");
+    let result = run_job(
+        &engine,
+        &spec,
+        &actions,
+        &mut job,
+        cancel,
+        |event| match event {
+            JobEvent::StepLog { .. } => live_entries += 1,
+            JobEvent::StepFinished(_) => finished += 1,
+            JobEvent::StepStarted { .. } | JobEvent::JobLog(_) => {}
+        },
+    )
     .await
     .expect("job ran");
     // Lo que crean los pasos es de root dentro del contenedor; sin devolverlo, esto fallaría.
@@ -152,6 +162,73 @@ async fn conditions_continue_on_error_and_outputs() {
     let unsupported: Vec<_> = result.unsupported().map(|(step, _)| step.index).collect();
     assert_eq!(unsupported, [6]);
     assert!(texts(&result, 6)[0].starts_with("not supported: jobs.build.steps[6].uses"));
+    assert!(texts(&result, 6)[0].contains("is a JavaScript action (node"));
+    assert!(result.messages.iter().any(|entry| matches!(
+        entry,
+        LogEntry::Runner(text) if text.contains("action `actions/checkout@v4`")
+    )));
+}
+
+const ACTIONS: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          mkdir -p .github/actions/hello
+          printf 'name: hello\nruns:\n  using: composite\n  steps:\n    - run: echo hi\n      shell: bash\n' > .github/actions/hello/action.yml
+      - continue-on-error: true
+        uses: ./.github/actions/hello
+      - continue-on-error: true
+        uses: ./.github/actions/missing
+      - uses: docker://alpine:3
+"#;
+
+/// Las acciones locales se leen al llegar a su paso: aquí las crea el paso anterior.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn local_actions_are_read_when_their_step_runs() {
+    let result = run(ACTIONS, "actions", CancelToken::never()).await;
+    use StepConclusion::{Failure, Success};
+    assert_eq!(
+        outcomes(&result),
+        [
+            (Success, Success),
+            (Failure, Success),
+            (Failure, Success),
+            (Failure, Failure),
+        ]
+    );
+    assert!(texts(&result, 1)[0].contains("`./.github/actions/hello` is a composite action"));
+    assert!(result.steps[1].unsupported.is_some());
+    assert_eq!(result.steps[2].unsupported, None);
+    assert!(texts(&result, 2)[0].contains("can't find `action.yml`"));
+    assert!(texts(&result, 3)[0].contains("`docker://alpine:3` is a Docker container action"));
+}
+
+/// Una acción remota que no existe hace fallar el job antes de arrancar nada.
+#[tokio::test]
+#[ignore = "needs Docker and network access to GitHub"]
+async fn a_missing_remote_action_fails_the_job_setup() {
+    let yaml = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo never
+      - uses: juanmmm21/this-repo-does-not-exist-lcr@v1
+"#;
+    let result = run(yaml, "missing-action", CancelToken::never()).await;
+    assert_eq!(result.conclusion, JobConclusion::Failure);
+    assert!(result.steps.is_empty());
+    let annotation = result.annotations().next().expect("setup error");
+    assert!(
+        annotation
+            .message
+            .starts_with("jobs.build.steps[1].uses: unable to resolve action")
+    );
 }
 
 const STEP_TIMEOUT: &str = r#"
