@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod container;
 pub mod context;
+pub mod diagnosis;
 pub mod docker_action;
 pub mod file_commands;
 mod hash_files;
@@ -29,6 +30,7 @@ pub use context::{
     ActionsRuntime, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime, PreparedStep,
     RunInfo, StepConclusion, StepError, StepPhase, StepRecord, StepScript, StepsState,
 };
+pub use diagnosis::{FailureHint, FailureHints};
 pub use docker_action::{ACTION_HOME_DIR, DockerRun, DockerStepImage, split_args};
 pub use file_commands::{FileCommand, FileCommandError, FileCommands, PrependPath};
 pub use image::{ImageMap, ImageMapError, UnsupportedRunner};

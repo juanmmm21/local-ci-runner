@@ -6,6 +6,7 @@ use crate::container::{
     OutputLine,
 };
 use crate::context::{EVENT_PATH, PreparedStep, RUNNER_TEMP_DIR, RunInfo};
+use crate::diagnosis::FailureHints;
 use crate::docker_action::DockerStepImage;
 use crate::file_commands::{FileCommand, FileCommands};
 use crate::workflow_commands::{Annotation, AnnotationLevel, CommandProcessor, LogEntry, Masker};
@@ -309,7 +310,9 @@ pub async fn run_step(
     }
 
     let mut processor = CommandProcessor::new(masker);
+    let mut hints = FailureHints::default();
     let mut on_line = |line: OutputLine| {
+        hints.observe(&line.text);
         for entry in processor.process(line) {
             push(entry, &mut log);
         }
@@ -372,6 +375,13 @@ pub async fn run_step(
     let mut all_state = processor.state().clone();
     all_state.extend(state);
     let command_failed = processor.failed();
+    if exit_code != 0 || command_failed {
+        for hint in hints.hints() {
+            let mut annotation = hint.annotation();
+            annotation.message = masker.mask(&annotation.message);
+            push(LogEntry::Annotation(annotation), &mut log);
+        }
+    }
     let commands = FileCommands {
         env,
         outputs: all_outputs,
