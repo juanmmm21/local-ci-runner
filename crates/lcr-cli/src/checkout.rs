@@ -21,6 +21,8 @@ pub struct Checkout {
     pub git_ref: Option<String>,
     /// `owner/repo` sacado del remoto `origin` si apunta a GitHub.
     pub repository: Option<String>,
+    /// Rama por defecto según `origin/HEAD`, si el clon la conoce.
+    pub default_branch: Option<String>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -53,11 +55,19 @@ pub fn inspect(dir: &Path) -> Result<Checkout, String> {
     let repository = git_text(&root, &["remote", "get-url", "origin"])
         .ok()
         .and_then(|url| github_repository(&url));
+    let default_branch = git_text(
+        &root,
+        &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .ok()
+    .and_then(|name| name.strip_prefix("origin/").map(str::to_owned))
+    .filter(|name| !name.is_empty());
     Ok(Checkout {
         root,
         sha,
         git_ref,
         repository,
+        default_branch,
     })
 }
 

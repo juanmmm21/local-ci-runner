@@ -7,10 +7,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use lcr_exec::{
-    ActionStore, Annotation, AnnotationLevel, CancelHandle, ContainerSpec, Engine, ImageMap,
-    ImageStatus, JobConclusion, JobEnvironment, JobEvent, JobResult, LogEntry, MatrixPosition,
-    OutputStream, RunInfo, StepConclusion, StepResult, run_job,
+    ActionStore, ActionsRuntime, Annotation, AnnotationLevel, CancelHandle, ContainerSpec, Engine,
+    ImageMap, ImageStatus, JobConclusion, JobEnvironment, JobEvent, JobResult, LogEntry,
+    MatrixPosition, OutputStream, RunInfo, StepConclusion, StepResult, run_job,
 };
+use lcr_results::{JobGrant, ResultsServer};
 use lcr_workflow::Workflow;
 use lcr_workflow::expr::{Contexts, ExprValue};
 use lcr_workflow::plan::{PlanEntry, PlannedJob, plan_job};
@@ -100,6 +101,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     if orphans > 0 {
         println!("removed {orphans} container(s) left behind by an earlier lcr run");
     }
+    let results = start_results(&engine).await;
 
     let (handle, token) = CancelHandle::new();
     tokio::spawn(async move {
@@ -155,6 +157,21 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             &IndexMap::new(),
         )
         .map_err(|error| error.to_string())?;
+        // Se revoca al soltarlo, al acabar el job.
+        let access = match &results {
+            Some(server) => match server.grant(job_grant(&run)) {
+                Ok(access) => Some(access),
+                Err(error) => {
+                    println!("  [lcr] no cache for this job: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        environment.set_actions_runtime(access.as_ref().map(|access| ActionsRuntime {
+            results_url: access.results_url().to_owned(),
+            token: access.token().to_owned(),
+        }));
 
         let copy = match &checkout {
             Some(checkout) if !args.bind => {
@@ -191,6 +208,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
                 );
             }
         }
+        drop(access);
         let result = result.map_err(|error| error.to_string())?;
         print_summary(&result, started.elapsed().as_secs_f64());
         if !passed(&result) {
@@ -198,10 +216,63 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         }
     }
 
+    if let Some(server) = results {
+        if let Err(error) = server.shutdown().await {
+            eprintln!("warning: {error}");
+        }
+    }
     if failed == 0 {
         Ok(())
     } else {
         Err(format!("{failed} of {total} job(s) did not succeed"))
+    }
+}
+
+/// Arranca el servicio de resultados (caché y artefactos, ADR 0007) en la pasarela de Docker. Si
+/// no se puede, los jobs corren igual y sus acciones de caché avisan de que no hay servicio.
+async fn start_results(engine: &Engine) -> Option<ResultsServer> {
+    let Some(root) = results_root() else {
+        println!("[lcr] no cache service: cannot find a cache directory (set HOME)");
+        return None;
+    };
+    let gateway = match engine.bridge_gateway().await {
+        Ok(gateway) => gateway,
+        Err(error) => {
+            println!("[lcr] no cache service: {error}");
+            return None;
+        }
+    };
+    match ResultsServer::start(gateway.into(), &root).await {
+        Ok(server) => Some(server),
+        Err(error) => {
+            println!("[lcr] no cache service: {error}");
+            None
+        }
+    }
+}
+
+fn results_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .map(|cache| cache.join("lcr").join("results"))
+}
+
+/// Dónde guarda y busca cachés un job: su ref, luego la base de un pull request y la rama por
+/// defecto, como GitHub.
+fn job_grant(run: &RunInfo) -> JobGrant {
+    let mut fallback_refs = Vec::new();
+    if let Some(base) = &run.base_ref {
+        fallback_refs.push(format!("refs/heads/{base}"));
+    }
+    if let Some(default) = run.event["repository"]["default_branch"].as_str() {
+        fallback_refs.push(format!("refs/heads/{default}"));
+    }
+    JobGrant {
+        repository: run.repository.clone(),
+        git_ref: run.git_ref.clone(),
+        fallback_refs,
+        run_id: run.run_id,
     }
 }
 
@@ -249,12 +320,16 @@ fn run_info(
         .map_or(("local", repository.as_str()), |(owner, name)| {
             (owner, name)
         });
+    let default_branch = checkout
+        .and_then(|checkout| checkout.default_branch.clone())
+        .unwrap_or_else(|| "main".to_owned());
     let mut event = json!({
         "ref": git_ref,
         "repository": {
             "full_name": repository,
             "name": name,
             "owner": { "login": owner },
+            "default_branch": default_branch,
         },
     });
     match args.event.as_str() {
