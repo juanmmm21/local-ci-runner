@@ -2,13 +2,57 @@
 //! comandos de flujo en el log y enmascarado.
 
 use crate::container::{ExecError, ExecRequest, FileToWrite, JobContainer};
-use crate::context::{EVENT_PATH, PreparedStep, RunInfo};
+use crate::context::{EVENT_PATH, PreparedStep, RUNNER_TEMP_DIR, RunInfo};
 use crate::file_commands::{FileCommand, FileCommands};
 use crate::workflow_commands::{Annotation, AnnotationLevel, CommandProcessor, LogEntry, Masker};
 
 /// Tope de lo que se lee de los ficheros de comandos de un paso. GitHub no pone uno general
 /// (solo el del resumen), pero aquí se leen en memoria y un paso no puede tumbar el runner.
 pub const FILE_COMMANDS_READ_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Envoltorio del proceso del paso: apunta su PID y se convierte en él con `exec`, para que
+/// [`kill_step`] sepa qué árbol matar. Docker no tiene forma de matar un `exec` desde fuera. Si
+/// no puede escribir el PID el paso corre igual: solo se pierde poder matarlo antes de que acabe
+/// el job.
+const PID_WRAPPER: &str = r#"echo $$ > "$0" 2>/dev/null; exec "$@""#;
+
+/// Mata el proceso de un paso y todos sus descendientes. Primero los para (`STOP`) para que no
+/// sigan creando hijos mientras se recorre el árbol; `children` de `/proc` lo trae el kernel de
+/// cualquier distribución corriente.
+const KILL_TREE: &str = r#"pid=$(cat "$0" 2>/dev/null) || exit 0
+kill_tree() {
+  kill -STOP "$1" 2>/dev/null
+  for child in $(cat /proc/"$1"/task/*/children 2>/dev/null); do kill_tree "$child"; done
+  kill -KILL "$1" 2>/dev/null
+}
+[ -n "$pid" ] && kill_tree "$pid"
+exit 0"#;
+
+fn pid_path(index: usize) -> String {
+    format!("{RUNNER_TEMP_DIR}/step-{index}.pid")
+}
+
+/// Mata lo que quede vivo del paso `index` (por tiempo agotado o cancelación). Si el paso ya
+/// terminó no hace nada.
+pub async fn kill_step(container: &JobContainer, index: usize) -> Result<(), ExecError> {
+    let argv = [
+        "sh".to_owned(),
+        "-c".to_owned(),
+        KILL_TREE.to_owned(),
+        pid_path(index),
+    ];
+    container
+        .exec(
+            &ExecRequest {
+                argv: &argv,
+                env: &[],
+                working_dir: "/",
+            },
+            |_| {},
+        )
+        .await?;
+    Ok(())
+}
 
 /// Resultado de un paso.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,11 +165,18 @@ pub async fn run_step(
     }));
     container.write_files(&files).await?;
 
+    let mut argv = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        PID_WRAPPER.to_owned(),
+        pid_path(step.index),
+    ];
+    argv.extend(step.argv.iter().cloned());
     let mut processor = CommandProcessor::new(masker);
     let exit_code = container
         .exec(
             &ExecRequest {
-                argv: &step.argv,
+                argv: &argv,
                 env: &env,
                 working_dir: &step.working_directory,
             },
