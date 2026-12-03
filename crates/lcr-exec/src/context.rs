@@ -12,8 +12,8 @@ use lcr_workflow::expr::{
 };
 use lcr_workflow::matrix::Combination;
 use lcr_workflow::{
-    ActionManifest, ActionRef, ActionRuns, BoolOrExpr, Defaults, Env, Job, JobBody, NodeAction,
-    NumberOrExpr, Step, StepAction, Workflow,
+    ActionManifest, ActionOutput, ActionRef, ActionRuns, BoolOrExpr, CompositeAction, Defaults,
+    Env, Job, JobBody, NodeAction, NumberOrExpr, Step, StepAction, Workflow,
 };
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
@@ -35,6 +35,8 @@ pub const TOOL_CACHE_DIR: &str = "/opt/hostedtoolcache";
 pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(360 * 60);
 /// `PATH` si la imagen no trae uno: el de serie de las imágenes de Debian y Ubuntu.
 pub const FALLBACK_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Cuántas acciones compuestas puede haber una dentro de otra, el mismo límite que GitHub.
+pub const MAX_COMPOSITE_DEPTH: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StepError {
@@ -293,8 +295,36 @@ pub struct PreparedStep {
     pub messages: Vec<LogEntry>,
 }
 
+/// Lo que distingue a los pasos de dentro de una acción compuesta de los del job.
+#[derive(Debug, Clone, PartialEq)]
+struct CompositeScope {
+    /// Ruta del `uses:` que abrió la compuesta, para los errores de sus `outputs`.
+    uses_path: String,
+    /// 1 para una compuesta usada desde el job, 2 para una usada desde ésa…
+    depth: usize,
+    /// `github.action_path` y `GITHUB_ACTION_PATH`: la carpeta de la acción en el contenedor.
+    action_path: String,
+    /// `owner/repo` y versión de una remota; vacíos en las locales.
+    repository: String,
+    git_ref: String,
+    outputs: IndexMap<String, ActionOutput>,
+}
+
+/// Un paso `uses:` de una acción compuesta, listo para correr sus pasos uno a uno.
+#[derive(Debug, Clone)]
+pub struct CompositeStep {
+    /// Nombre que enseña GitHub (con las expresiones del `name` ya evaluadas).
+    pub name: String,
+    /// Avisos sobre las entradas (inesperadas, obsoletas).
+    pub messages: Vec<LogEntry>,
+    /// Entorno de los pasos de la acción: con sus `inputs`, su propio contexto `steps` y el
+    /// `env` del paso que la usa por debajo del de cada paso.
+    pub environment: JobEnvironment,
+}
+
 /// Todo lo que comparten los pasos de un job: contextos fijos, entorno de workflow y job y
-/// `defaults.run` ya combinados.
+/// `defaults.run` ya combinados. Los pasos de una acción compuesta tienen el suyo propio, que
+/// sale de éste con [`JobEnvironment::enter_composite`].
 #[derive(Debug, Clone)]
 pub struct JobEnvironment {
     job: Job,
@@ -315,6 +345,19 @@ pub struct JobEnvironment {
     actions: IndexMap<usize, Result<ResolvedAction, String>>,
     /// `node` de la imagen, si tiene.
     node: Option<NodeRuntime>,
+    /// Comienzo de la ruta de los pasos en los errores (`jobs.build.steps`).
+    steps_path: String,
+    /// Primer hueco de los pasos de este nivel (ver [`StepPhase::slot`]): los de una compuesta
+    /// van después de los del job para que nunca compartan ficheros ni PID.
+    slot_base: usize,
+    /// Acciones de los pasos de las compuestas, por la ruta de índices desde este nivel
+    /// (`[2, 0]` es el primer paso de la compuesta del paso 2).
+    nested_actions: IndexMap<Vec<usize>, Result<ResolvedAction, String>>,
+    /// `Some` si son los pasos de una acción compuesta.
+    composite: Option<CompositeScope>,
+    /// `env` del paso que usa la compuesta (y de los que envuelven a ése): pisa a `GITHUB_ENV`
+    /// y lo pisa el `env` de cada paso de dentro.
+    scope_env: Env,
 }
 
 impl JobEnvironment {
@@ -343,7 +386,7 @@ impl JobEnvironment {
         };
 
         let mut contexts = Contexts::new();
-        contexts.insert("github", github_context(run, job_id, None));
+        contexts.insert("github", github_context(run, job_id, None, None));
         contexts.insert("runner", runner_context());
         contexts.insert(
             "vars",
@@ -399,6 +442,7 @@ impl JobEnvironment {
         };
 
         Ok(Self {
+            steps_path: format!("jobs.{}.steps", job.id),
             job,
             steps,
             run: run.clone(),
@@ -410,6 +454,10 @@ impl JobEnvironment {
             defaults,
             actions: IndexMap::new(),
             node: None,
+            slot_base: 0,
+            nested_actions: IndexMap::new(),
+            composite: None,
+            scope_env: Env::new(),
         })
     }
 
@@ -420,6 +468,207 @@ impl JobEnvironment {
 
     pub fn action(&self, index: usize) -> Option<&Result<ResolvedAction, String>> {
         self.actions.get(&index)
+    }
+
+    /// Lo que ha dado cargar la acción de un paso de dentro de una compuesta: `path` son los
+    /// índices desde este nivel (`[2, 0]`, el primer paso de la compuesta del paso 2). Con un
+    /// solo índice es lo mismo que [`JobEnvironment::set_action`].
+    pub fn set_nested_action(&mut self, path: &[usize], action: Result<ResolvedAction, String>) {
+        match path {
+            [] => {}
+            [index] => self.set_action(*index, action),
+            _ => {
+                self.nested_actions.insert(path.to_vec(), action);
+            }
+        }
+    }
+
+    /// La acción compuesta del paso `index`, si lo es y ya está cargada.
+    pub fn composite_action(&self, index: usize) -> Option<(&ResolvedAction, &CompositeAction)> {
+        match self.actions.get(&index) {
+            Some(Ok(action @ ResolvedAction::Manifest { manifest, .. })) => match &manifest.runs {
+                ActionRuns::Composite(composite) => Some((action, composite)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Cuántos huecos (ver [`StepPhase::slot`]) usan los pasos de este nivel.
+    pub fn slot_count(&self) -> usize {
+        3 * self.steps.len()
+    }
+
+    /// Si son los pasos de una acción compuesta.
+    pub fn is_composite_scope(&self) -> bool {
+        self.composite.is_some()
+    }
+
+    /// Prepara los pasos de la acción compuesta del paso `index`: evalúa sus entradas y su `env`
+    /// con los contextos del paso, y deja un entorno propio cuyos huecos empiezan en
+    /// `slot_base`. Dentro no hay `secrets` ni `defaults.run`, como en GitHub.
+    pub fn enter_composite(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+        slot_base: usize,
+    ) -> Result<CompositeStep, StepError> {
+        let no_step = || StepError::NoSuchStep {
+            job: self.job.id.clone(),
+            index,
+        };
+        let path = |field: &str| self.step_path(index, field);
+        let Some(Ok(
+            action @ ResolvedAction::Manifest {
+                manifest,
+                container_dir,
+                ..
+            },
+        )) = self.actions.get(&index)
+        else {
+            return Err(no_step());
+        };
+        let ActionRuns::Composite(composite) = &manifest.runs else {
+            return Err(no_step());
+        };
+        let depth = self.composite.as_ref().map_or(0, |scope| scope.depth) + 1;
+        if depth > MAX_COMPOSITE_DEPTH {
+            return Err(StepError::Action {
+                path: path("uses"),
+                message: format!(
+                    "{} nested more than {MAX_COMPOSITE_DEPTH} levels deep, which GitHub does not allow",
+                    action.describe()
+                ),
+            });
+        }
+
+        let (step, _, contexts, env) = self.step_scope(index, steps, status)?;
+        let StepAction::Uses { reference, with } = &step.action else {
+            return Err(no_step());
+        };
+        let eval = EvalEnv {
+            status,
+            ..EvalEnv::new(&contexts)
+        };
+        let name = match &step.name {
+            Some(name) => render(name, &eval).map_err(|source| StepError::Expr {
+                path: path("name"),
+                source,
+            })?,
+            None => step.display_name(),
+        };
+        let mut messages = Vec::new();
+        let inputs = action_inputs(manifest, with, &eval, &path, &mut messages)?;
+
+        let mut scope_env = self.scope_env.clone();
+        for key in step.env.keys() {
+            if let Some(value) = env.get(key) {
+                scope_env.insert(key.clone(), value.clone());
+            }
+        }
+        let mut child_contexts = self.contexts.clone();
+        child_contexts.forbid("secrets");
+        child_contexts.insert(
+            "inputs",
+            ExprValue::Object(
+                inputs
+                    .into_iter()
+                    .map(|(name, value)| (name, ExprValue::String(value)))
+                    .collect(),
+            ),
+        );
+        let mut actions = IndexMap::new();
+        let mut nested_actions = IndexMap::new();
+        for (key, nested) in &self.nested_actions {
+            match key.as_slice() {
+                [first, inner] if *first == index => {
+                    actions.insert(*inner, nested.clone());
+                }
+                [first, rest @ ..] if *first == index => {
+                    nested_actions.insert(rest.to_vec(), nested.clone());
+                }
+                _ => {}
+            }
+        }
+        let (repository, git_ref) = remote_identity(reference);
+        let environment = JobEnvironment {
+            job: self.job.clone(),
+            steps: composite.steps.clone(),
+            run: self.run.clone(),
+            contexts: child_contexts,
+            env: self.env.clone(),
+            file_env: self.file_env.clone(),
+            prepend_path: self.prepend_path.clone(),
+            image_path: self.image_path.clone(),
+            defaults: Defaults::default(),
+            actions,
+            node: self.node.clone(),
+            steps_path: format!("{} → runs.steps", path("uses")),
+            slot_base,
+            nested_actions,
+            composite: Some(CompositeScope {
+                uses_path: path("uses"),
+                depth,
+                action_path: container_dir.clone(),
+                repository,
+                git_ref,
+                outputs: manifest.outputs.clone(),
+            }),
+            scope_env,
+        };
+        Ok(CompositeStep {
+            name,
+            messages,
+            environment,
+        })
+    }
+
+    /// Se queda con lo que `other` (los pasos de una compuesta, o el job al llegar al `post` de
+    /// una acción de dentro de una) ha acumulado de `GITHUB_ENV` y `GITHUB_PATH`: empezó con lo
+    /// de éste, así que lo suyo ya lo incluye en el orden bueno.
+    pub fn sync_files_from(&mut self, other: &JobEnvironment) {
+        self.file_env.clone_from(&other.file_env);
+        self.prepend_path.clone_from(&other.prepend_path);
+    }
+
+    /// Evalúa las `outputs` de la acción compuesta al acabar sus pasos (en un entorno de
+    /// [`JobEnvironment::enter_composite`]). Una que no se puede evaluar se queda fuera y vuelve
+    /// como aviso, igual que las del job.
+    pub fn composite_outputs(
+        &self,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> (IndexMap<String, String>, Vec<StepError>) {
+        let Some(scope) = &self.composite else {
+            return (IndexMap::new(), Vec::new());
+        };
+        let mut contexts = self.contexts.clone();
+        contexts.insert(
+            "github",
+            github_context(&self.run, &self.job.id, None, Some(scope)),
+        );
+        contexts.insert("steps", steps.to_value());
+        contexts.insert("job", job_context(status));
+        contexts.insert("env", env_value(&self.visible_env()));
+        let eval = EvalEnv {
+            status,
+            ..EvalEnv::new(&contexts)
+        };
+        let mut outputs = IndexMap::new();
+        let mut errors = Vec::new();
+        for (key, output) in &scope.outputs {
+            match render(output.value.as_deref().unwrap_or_default(), &eval) {
+                Ok(value) => {
+                    outputs.insert(key.clone(), value);
+                }
+                Err(source) => errors.push(StepError::Expr {
+                    path: format!("{} (outputs.{key}.value of the action)", scope.uses_path),
+                    source,
+                }),
+            }
+        }
+        (outputs, errors)
     }
 
     /// El `node` de la imagen, buscado al arrancar el contenedor.
@@ -438,7 +687,10 @@ impl JobEnvironment {
                     reference: ActionRef::Local(_),
                     ..
                 } => true,
-                StepAction::Uses { .. } => self.node_action(index).is_some(),
+                // Una compuesta puede llevar dentro una de JavaScript o una local.
+                StepAction::Uses { .. } => {
+                    self.node_action(index).is_some() || self.composite_action(index).is_some()
+                }
                 StepAction::Run(_) => false,
             })
     }
@@ -464,7 +716,7 @@ impl JobEnvironment {
     /// vez por commit.
     pub fn action_mounts(&self) -> Vec<ReadOnlyMount> {
         let mut mounts: Vec<ReadOnlyMount> = Vec::new();
-        for action in self.actions.values() {
+        for action in self.actions.values().chain(self.nested_actions.values()) {
             if let Ok(ResolvedAction::Manifest {
                 mount: Some(mount), ..
             }) = action
@@ -542,7 +794,7 @@ impl JobEnvironment {
             job: job_id.clone(),
             index,
         })?;
-        let path = |field: &str| format!("jobs.{job_id}.steps[{index}].{field}");
+        let path = |field: &str| self.step_path(index, field);
         let (node_action, with) = match &step.action {
             StepAction::Run(_) => (None, None),
             StepAction::Uses { with, .. } => match self.actions.get(&index) {
@@ -587,21 +839,7 @@ impl JobEnvironment {
             });
         }
 
-        let action_id = self.action_id(index, step);
-        let mut contexts = self.contexts.clone();
-        contexts.insert(
-            "github",
-            github_context(&self.run, job_id, Some(&action_id)),
-        );
-        contexts.insert("steps", steps.to_value());
-        contexts.insert("job", job_context(status));
-
-        // El paso ve en `env` lo de workflow, job y `GITHUB_ENV` mientras evalúa su propio `env`.
-        let mut env = self.visible_env();
-        render_env_layer(&step.env, &mut env, &contexts, |key| {
-            path(&format!("env.{key}"))
-        })?;
-        contexts.insert("env", env_value(&env));
+        let (_, action_id, contexts, env) = self.step_scope(index, steps, status)?;
         let eval = EvalEnv {
             status,
             ..EvalEnv::new(&contexts)
@@ -616,7 +854,7 @@ impl JobEnvironment {
             None => step.display_name(),
         };
         let name = phase.step_name(&name);
-        let slot = phase.slot(index, self.steps.len());
+        let slot = self.slot_base + phase.slot(index, self.steps.len());
 
         if let (Some((action, manifest, node)), Some(with)) = (node_action, with) {
             let runtime = self.node_runtime(action, node, &path("uses"))?;
@@ -635,24 +873,15 @@ impl JobEnvironment {
             let mut messages = Vec::new();
             let inputs = action_inputs(manifest, with, &eval, &path, &mut messages)?;
             let mut process_env = self.process_env(&env, &action_id, slot);
-            for (key, value) in inputs {
-                process_env.insert(key, value);
+            for (name, value) in inputs {
+                process_env.insert(input_variable(&name), value);
             }
             for (key, value) in state {
                 process_env.insert(format!("STATE_{key}"), value.clone());
             }
             let (repository, git_ref) = match &step.action {
-                StepAction::Uses {
-                    reference:
-                        ActionRef::Remote {
-                            owner,
-                            repo,
-                            git_ref,
-                            ..
-                        },
-                    ..
-                } => (format!("{owner}/{repo}"), git_ref.clone()),
-                _ => (String::new(), String::new()),
+                StepAction::Uses { reference, .. } => remote_identity(reference),
+                StepAction::Run(_) => (String::new(), String::new()),
             };
             process_env.insert("GITHUB_ACTION_PATH".to_owned(), container_dir.clone());
             process_env.insert("GITHUB_ACTION_REPOSITORY".to_owned(), repository);
@@ -910,8 +1139,43 @@ impl JobEnvironment {
         )
     }
 
-    fn step_path(&self, index: usize, field: &str) -> String {
-        format!("jobs.{}.steps[{index}].{field}", self.job.id)
+    /// Ruta de un campo de un paso de este nivel para los errores
+    /// (`jobs.build.steps[2].uses`, o la de dentro de una compuesta).
+    pub fn step_path(&self, index: usize, field: &str) -> String {
+        format!("{}[{index}].{field}", self.steps_path)
+    }
+
+    /// Contextos y entorno de un paso con su propio `env` ya evaluado: mientras se evalúa, el
+    /// paso ve en `env` lo de workflow, job, `GITHUB_ENV` y la compuesta que lo contiene.
+    fn step_scope(
+        &self,
+        index: usize,
+        steps: &StepsState,
+        status: JobStatus,
+    ) -> Result<(&Step, String, Contexts, Env), StepError> {
+        let step = self.steps.get(index).ok_or_else(|| StepError::NoSuchStep {
+            job: self.job.id.clone(),
+            index,
+        })?;
+        let action_id = self.action_id(index, step);
+        let mut contexts = self.contexts.clone();
+        contexts.insert(
+            "github",
+            github_context(
+                &self.run,
+                &self.job.id,
+                Some(&action_id),
+                self.composite.as_ref(),
+            ),
+        );
+        contexts.insert("steps", steps.to_value());
+        contexts.insert("job", job_context(status));
+        let mut env = self.visible_env();
+        render_env_layer(&step.env, &mut env, &contexts, |key| {
+            self.step_path(index, &format!("env.{key}"))
+        })?;
+        contexts.insert("env", env_value(&env));
+        Ok((step, action_id, contexts, env))
     }
 
     /// Contextos del job con el `env` de workflow y job, para sus propios campos.
@@ -921,10 +1185,11 @@ impl JobEnvironment {
         contexts
     }
 
-    /// Entorno de workflow y job con lo de `GITHUB_ENV` encima.
+    /// Entorno de workflow y job con lo de `GITHUB_ENV` encima y, dentro de una compuesta, el
+    /// `env` del paso que la usa.
     fn visible_env(&self) -> Env {
         let mut env = self.env.clone();
-        for (key, value) in &self.file_env {
+        for (key, value) in self.file_env.iter().chain(&self.scope_env) {
             env.insert(key.clone(), value.clone());
         }
         env
@@ -944,7 +1209,12 @@ impl JobEnvironment {
         let mut contexts = self.contexts.clone();
         contexts.insert(
             "github",
-            github_context(&self.run, &self.job.id, Some(&self.action_id(index, step))),
+            github_context(
+                &self.run,
+                &self.job.id,
+                Some(&self.action_id(index, step)),
+                self.composite.as_ref(),
+            ),
         );
         contexts.insert("steps", steps.to_value());
         contexts.insert("job", job_context(status));
@@ -990,6 +1260,16 @@ impl JobEnvironment {
         for command in FileCommand::ALL {
             env.insert(command.env_var().to_owned(), command.path(slot));
         }
+        // Los pasos de una compuesta ven dónde está su acción; una de JavaScript de dentro pone
+        // después los suyos encima.
+        if let Some(scope) = &self.composite {
+            env.insert("GITHUB_ACTION_PATH".to_owned(), scope.action_path.clone());
+            env.insert(
+                "GITHUB_ACTION_REPOSITORY".to_owned(),
+                scope.repository.clone(),
+            );
+            env.insert("GITHUB_ACTION_REF".to_owned(), scope.git_ref.clone());
+        }
         let run = &self.run;
         let defaults = [
             ("GITHUB_ACTIONS", "true".to_owned()),
@@ -1028,6 +1308,20 @@ impl JobEnvironment {
     }
 }
 
+/// `owner/repo` y versión de una acción remota (`GITHUB_ACTION_REPOSITORY` y `_REF`); vacíos
+/// en las demás.
+fn remote_identity(reference: &ActionRef) -> (String, String) {
+    match reference {
+        ActionRef::Remote {
+            owner,
+            repo,
+            git_ref,
+            ..
+        } => (format!("{owner}/{repo}"), git_ref.clone()),
+        _ => (String::new(), String::new()),
+    }
+}
+
 /// Nombre de `GITHUB_ACTION` de un paso sin `id`, antes de numerar los repetidos.
 fn default_action_id(step: &Step) -> String {
     match &step.action {
@@ -1047,9 +1341,9 @@ fn default_action_id(step: &Step) -> String {
     }
 }
 
-/// Las entradas de una acción como variables `INPUT_<NOMBRE>`: lo de `with:` o, si no, el
-/// `default` del manifiesto, las dos evaluadas con los contextos del paso. Como GitHub, las
-/// entradas de `with:` que la acción no declara se pasan igual con un aviso.
+/// Las entradas de una acción (nombre → valor): lo de `with:` o, si no, el `default` del
+/// manifiesto, las dos evaluadas con los contextos del paso. Como GitHub, las entradas de
+/// `with:` que la acción no declara se pasan igual con un aviso.
 fn action_inputs(
     manifest: &ActionManifest,
     with: &IndexMap<String, String>,
@@ -1078,11 +1372,10 @@ fn action_inputs(
             }
             None => unexpected.push(format!("'{key}'")),
         }
-        inputs.insert(input_variable(key), rendered);
+        inputs.insert(key.clone(), rendered);
     }
     for (name, input) in &manifest.inputs {
-        let variable = input_variable(name);
-        if inputs.contains_key(&variable) {
+        if inputs.keys().any(|given| given.eq_ignore_ascii_case(name)) {
             continue;
         }
         if let Some(default) = &input.default {
@@ -1090,7 +1383,7 @@ fn action_inputs(
                 path: format!("{} (default of input `{name}`)", path("uses")),
                 source,
             })?;
-            inputs.insert(variable, rendered);
+            inputs.insert(name.clone(), rendered);
         }
     }
     if !unexpected.is_empty() {
@@ -1222,9 +1515,24 @@ fn runner_arch() -> &'static str {
     }
 }
 
-fn github_context(run: &RunInfo, job_id: &str, action: Option<&str>) -> ExprValue {
+fn github_context(
+    run: &RunInfo,
+    job_id: &str,
+    action: Option<&str>,
+    composite: Option<&CompositeScope>,
+) -> ExprValue {
+    let (action_path, action_repository, action_ref) = composite.map_or(("", "", ""), |scope| {
+        (
+            scope.action_path.as_str(),
+            scope.repository.as_str(),
+            scope.git_ref.as_str(),
+        )
+    });
     ExprValue::from(json!({
         "action": action.unwrap_or_default(),
+        "action_path": action_path,
+        "action_repository": action_repository,
+        "action_ref": action_ref,
         "actor": run.actor,
         "triggering_actor": run.actor,
         "api_url": run.api_url(),
@@ -2086,6 +2394,210 @@ jobs:
             errors[0]
                 .to_string()
                 .starts_with("jobs.build.outputs.broken:")
+        );
+    }
+
+    const COMPOSITE_WORKFLOW: &str = r#"
+on: push
+env:
+  LEVEL: workflow
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: python
+        working-directory: sub
+    steps:
+      - run: echo first
+      - id: setup
+        name: Set up ${{ github.actor }}
+        uses: owner/setup@v2
+        with:
+          version: "1.${{ 2 }}"
+          extra: yes
+        env:
+          LEVEL: outer-step
+          OUTER: kept
+"#;
+
+    const SETUP: &str = r#"
+inputs:
+  version:
+    required: true
+  flavor:
+    default: ${{ github.repository }}-plain
+outputs:
+  installed:
+    value: ${{ steps.install.outputs.path }}@${{ inputs.version }}
+  broken:
+    value: ${{ fromJSON('nope') }}
+runs:
+  using: composite
+  steps:
+    - id: install
+      run: echo ${{ inputs.version }} ${{ inputs.FLAVOR }} ${{ github.action_path }} $LEVEL
+      shell: bash
+      env:
+        LEVEL: inner-${{ env.LEVEL }}
+    - uses: owner/nested@v1
+    - run: echo ${{ secrets.TOKEN }}
+      shell: bash
+"#;
+
+    fn composite_action(written: &str, sha: &str, manifest: &str) -> ResolvedAction {
+        ResolvedAction::Manifest {
+            written: written.to_owned(),
+            sha: Some(sha.to_owned()),
+            dir: std::path::PathBuf::from("/cache/setup"),
+            container_dir: format!("/github/actions/owner/setup/{sha}"),
+            mount: Some(ReadOnlyMount {
+                source: std::path::PathBuf::from("/cache/setup"),
+                target: format!("/github/actions/owner/setup/{sha}"),
+            }),
+            manifest: Box::new(lcr_workflow::parse_action(manifest).expect("action")),
+        }
+    }
+
+    fn composite_env() -> JobEnvironment {
+        let mut env = job_env(COMPOSITE_WORKFLOW, "build");
+        env.set_action(1, Ok(composite_action("owner/setup@v2", SHA, SETUP)));
+        env.set_nested_action(
+            &[1, 1],
+            Ok(node_action(
+                "owner/nested@v1",
+                Some(SHA),
+                "runs:\n  using: node20\n  main: a.js\n  post: b.js\n",
+            )),
+        );
+        env
+    }
+
+    #[test]
+    fn composite_steps_get_inputs_scope_env_and_their_own_paths() {
+        let mut env = composite_env();
+        assert!(env.composite_action(1).is_some());
+        assert!(env.composite_action(0).is_none());
+        assert!(env.needs_node());
+        env.apply_file_commands(&FileCommands {
+            env: vec![
+                ("LEVEL".to_owned(), "file".to_owned()),
+                ("FROM_FILE".to_owned(), "yes".to_owned()),
+            ],
+            ..FileCommands::default()
+        });
+        let entered = env
+            .enter_composite(1, &StepsState::default(), JobStatus::Success, 100)
+            .expect("composite");
+        assert_eq!(entered.name, "Set up juanmmm21");
+        // `extra` no la declara la acción: se pasa igual, con aviso.
+        assert_eq!(entered.messages.len(), 1);
+        let inner = entered.environment;
+        assert!(inner.is_composite_scope());
+        assert_eq!(inner.slot_count(), 9);
+
+        let step = prepare(&inner, 0);
+        assert_eq!(step.slot, 100);
+        assert_eq!(
+            script(&step),
+            format!(
+                "echo 1.2 juanmmm21/local-ci-runner-plain /github/actions/owner/setup/{SHA} $LEVEL"
+            )
+        );
+        // El `env` del paso de fuera pisa a `GITHUB_ENV`, y el del paso de dentro a ése.
+        assert_eq!(step.env["LEVEL"], "inner-outer-step");
+        assert_eq!(step.env["OUTER"], "kept");
+        assert_eq!(step.env["FROM_FILE"], "yes");
+        assert_eq!(
+            step.env["GITHUB_ACTION_PATH"],
+            format!("/github/actions/owner/setup/{SHA}")
+        );
+        assert_eq!(step.env["GITHUB_ACTION_REPOSITORY"], "owner/setup");
+        assert_eq!(step.env["GITHUB_ACTION_REF"], "v2");
+        // `defaults.run` del job no llega dentro: el `shell` es el del paso y el directorio,
+        // el workspace.
+        assert_eq!(step.argv[0], "bash");
+        assert_eq!(step.working_directory, WORKSPACE_DIR);
+
+        // La de JavaScript de dentro, cargada en el «Set up job», con su `post`.
+        assert!(inner.has_phase(1, StepPhase::Post));
+        // El job monta la compuesta (la de dentro, en esta prueba, no trae montaje).
+        assert!(inner.action_mounts().is_empty());
+        assert_eq!(env.action_mounts().len(), 1);
+
+        // Dentro de una compuesta no hay `secrets`, como en GitHub.
+        let error = inner
+            .prepare_step(2, &StepsState::default(), JobStatus::Success)
+            .expect_err("no secrets");
+        assert!(
+            error
+                .to_string()
+                .starts_with("jobs.build.steps[1].uses → runs.steps[2].run:"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn composite_outputs_come_from_its_own_steps() {
+        let env = composite_env();
+        let inner = env
+            .enter_composite(1, &StepsState::default(), JobStatus::Success, 6)
+            .expect("composite")
+            .environment;
+        let mut steps = StepsState::default();
+        steps.record(
+            "install",
+            StepRecord {
+                outcome: StepConclusion::Success,
+                conclusion: StepConclusion::Success,
+                outputs: IndexMap::from([("path".to_owned(), "/opt/tool".to_owned())]),
+            },
+        );
+        let (outputs, errors) = inner.composite_outputs(&steps, JobStatus::Success);
+        assert_eq!(outputs["installed"], "/opt/tool@1.2");
+        assert!(!outputs.contains_key("broken"));
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]
+                .to_string()
+                .starts_with("jobs.build.steps[1].uses (outputs.broken.value of the action):")
+        );
+        // El job no tiene salidas de acción.
+        assert!(
+            env.composite_outputs(&steps, JobStatus::Success)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn composites_nest_at_most_ten_levels() {
+        let yaml = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./deep\n";
+        let deep = "runs:\n  using: composite\n  steps:\n    - uses: ./deep\n";
+        let local = ResolvedAction::Manifest {
+            written: "./deep".to_owned(),
+            sha: None,
+            dir: std::path::PathBuf::from("/work/deep"),
+            container_dir: format!("{WORKSPACE_DIR}/deep"),
+            mount: None,
+            manifest: Box::new(lcr_workflow::parse_action(deep).expect("action")),
+        };
+        let mut env = job_env(yaml, "build");
+        for level in 1..=MAX_COMPOSITE_DEPTH {
+            env.set_action(0, Ok(local.clone()));
+            env = env
+                .enter_composite(0, &StepsState::default(), JobStatus::Success, level * 3)
+                .unwrap_or_else(|error| panic!("level {level}: {error}"))
+                .environment;
+        }
+        env.set_action(0, Ok(local));
+        let error = env
+            .enter_composite(0, &StepsState::default(), JobStatus::Success, 99)
+            .expect_err("too deep");
+        assert!(
+            error
+                .to_string()
+                .contains("nested more than 10 levels deep")
         );
     }
 }
