@@ -224,9 +224,9 @@ async fn single_shot_uploads_and_branches_fall_back_to_the_default_one() {
     )
     .await;
     assert_eq!((status, &body["code"]), (400, &json!("invalid_argument")));
-    let artifacts = reqwest::Client::new()
+    let unknown = reqwest::Client::new()
         .post(format!(
-            "{}twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
+            "{}twirp/github.actions.results.api.v1.ArtifactService/MigrateArtifact",
             main.results_url()
         ))
         .bearer_auth(main.token())
@@ -235,14 +235,9 @@ async fn single_shot_uploads_and_branches_fall_back_to_the_default_one() {
         .send()
         .await
         .expect("request");
-    assert_eq!(artifacts.status().as_u16(), 501);
-    let body: Value =
-        serde_json::from_slice(&artifacts.bytes().await.expect("body")).expect("json");
-    assert!(
-        body["msg"]
-            .as_str()
-            .is_some_and(|m| m.contains("not supported by lcr yet"))
-    );
+    assert_eq!(unknown.status().as_u16(), 404);
+    let body: Value = serde_json::from_slice(&unknown.bytes().await.expect("body")).expect("json");
+    assert_eq!(body["code"], "bad_route");
 
     drop((main, feature));
     server.shutdown().await.expect("shutdown");
