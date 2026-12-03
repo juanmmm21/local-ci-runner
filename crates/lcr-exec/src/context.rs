@@ -397,6 +397,8 @@ pub struct JobEnvironment {
     runtime: Option<ActionsRuntime>,
     /// Carpeta del workspace en el PC, para `hashFiles`.
     workspace: Option<PathBuf>,
+    /// `github.token` y `secrets.GITHUB_TOKEN`, si el job tiene uno.
+    github_token: Option<String>,
 }
 
 impl JobEnvironment {
@@ -425,7 +427,7 @@ impl JobEnvironment {
         };
 
         let mut contexts = Contexts::new();
-        contexts.insert("github", github_context(run, job_id, None, None));
+        contexts.insert("github", github_context(run, job_id, None, None, None));
         contexts.insert("runner", runner_context());
         contexts.insert(
             "vars",
@@ -499,6 +501,7 @@ impl JobEnvironment {
             scope_env: Env::new(),
             runtime: None,
             workspace: None,
+            github_token: None,
         })
     }
 
@@ -661,6 +664,7 @@ impl JobEnvironment {
             scope_env,
             runtime: self.runtime.clone(),
             workspace: self.workspace.clone(),
+            github_token: self.github_token.clone(),
         };
         Ok(CompositeStep {
             name,
@@ -691,7 +695,13 @@ impl JobEnvironment {
         let mut contexts = self.contexts.clone();
         contexts.insert(
             "github",
-            github_context(&self.run, &self.job.id, None, Some(scope)),
+            github_context(
+                &self.run,
+                &self.job.id,
+                None,
+                Some(scope),
+                self.github_token.as_deref(),
+            ),
         );
         contexts.insert("steps", steps.to_value());
         contexts.insert("job", job_context(status));
@@ -728,6 +738,27 @@ impl JobEnvironment {
     /// tienen dónde guardar y las acciones lo dicen.
     pub fn set_actions_runtime(&mut self, runtime: Option<ActionsRuntime>) {
         self.runtime = runtime;
+    }
+
+    /// Token del job: `github.token` y `secrets.GITHUB_TOKEN`, como el que GitHub da a cada
+    /// job. Como en el runner oficial, no llega a ningún paso como variable si el workflow no lo
+    /// pide. Se llama antes de entrar en compuestas (que lo heredan).
+    pub fn set_github_token(&mut self, token: Option<String>) {
+        let token = token.filter(|token| !token.is_empty());
+        self.contexts.insert(
+            "github",
+            github_context(&self.run, &self.job.id, None, None, token.as_deref()),
+        );
+        let mut secrets = IndexMap::new();
+        if let Some(token) = &token {
+            secrets.insert("GITHUB_TOKEN".to_owned(), ExprValue::string(token.clone()));
+        }
+        self.contexts.insert("secrets", ExprValue::Object(secrets));
+        self.github_token = token;
+    }
+
+    pub fn github_token(&self) -> Option<&str> {
+        self.github_token.as_deref()
     }
 
     pub fn actions_runtime(&self) -> Option<&ActionsRuntime> {
@@ -1396,6 +1427,7 @@ impl JobEnvironment {
                 &self.job.id,
                 Some(&action_id),
                 self.composite.as_ref(),
+                self.github_token.as_deref(),
             ),
         );
         contexts.insert("steps", steps.to_value());
@@ -1445,6 +1477,7 @@ impl JobEnvironment {
                 &self.job.id,
                 Some(&self.action_id(index, step)),
                 self.composite.as_ref(),
+                self.github_token.as_deref(),
             ),
         );
         contexts.insert("steps", steps.to_value());
@@ -1835,6 +1868,7 @@ fn github_context(
     job_id: &str,
     action: Option<&str>,
     composite: Option<&CompositeScope>,
+    token: Option<&str>,
 ) -> ExprValue {
     let (action_path, action_repository, action_ref) = composite.map_or(("", "", ""), |scope| {
         (
@@ -1868,6 +1902,7 @@ fn github_context(
         "run_attempt": run.run_attempt.to_string(),
         "server_url": run.server_url,
         "sha": run.sha,
+        "token": token.unwrap_or_default(),
         "workflow": run.workflow,
         "workspace": WORKSPACE_DIR,
     }))
@@ -2484,6 +2519,37 @@ runs:
             assert_eq!(step.env["ACTIONS_RUNTIME_TOKEN"], runtime.token);
             assert_eq!(step.env["ACTIONS_RESULTS_URL"], runtime.results_url);
         }
+    }
+
+    #[test]
+    fn the_job_token_is_github_token_and_secrets_github_token() {
+        const TOKEN_WORKFLOW: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "[${{ github.token }}] [${{ secrets.GITHUB_TOKEN }}]"
+        env:
+          GH_TOKEN: ${{ github.token }}
+"#;
+        let mut env = job_env(TOKEN_WORKFLOW, "build");
+        // Sin token, las dos expresiones valen cadena vacía, como un secreto que no existe.
+        let without = prepare(&env, 0);
+        assert_eq!(script(&without), "echo \"[] []\"");
+        assert_eq!(without.env["GH_TOKEN"], "");
+
+        env.set_github_token(Some("ghs_job".to_owned()));
+        assert_eq!(env.github_token(), Some("ghs_job"));
+        let with = prepare(&env, 0);
+        assert_eq!(script(&with), "echo \"[ghs_job] [ghs_job]\"");
+        assert_eq!(with.env["GH_TOKEN"], "ghs_job");
+        // Como en el runner oficial, solo llega a los pasos que lo piden.
+        assert!(!with.env.contains_key("GITHUB_TOKEN"));
+
+        env.set_github_token(Some(String::new()));
+        assert_eq!(env.github_token(), None);
+        assert_eq!(script(&prepare(&env, 0)), "echo \"[] []\"");
     }
 
     #[test]
