@@ -17,6 +17,8 @@ use reqwest::header::ACCEPT;
 use serde_json::{Value as JsonValue, json};
 use thiserror::Error;
 
+use crate::container::{ACTIONS_DIR, ReadOnlyMount, WORKSPACE_DIR};
+
 /// Tope del tarball de una acción. Las más pesadas (con `node_modules` dentro) rondan las decenas
 /// de MiB; esto corta descargas absurdas sin molestar a las reales.
 pub const MAX_ACTION_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -102,6 +104,11 @@ pub enum ResolvedAction {
         sha: Option<String>,
         /// Carpeta de la acción en el host (la de su `action.yml`).
         dir: PathBuf,
+        /// La misma carpeta vista desde el contenedor del job.
+        container_dir: String,
+        /// Lo que hay que montar para que el contenedor la vea; `None` en las locales, que ya
+        /// están en el workspace.
+        mount: Option<ReadOnlyMount>,
         manifest: Box<ActionManifest>,
     },
     DockerImage(String),
@@ -197,6 +204,8 @@ impl ActionStore {
                         written,
                         sha: None,
                         dir,
+                        container_dir: join_container_path(WORKSPACE_DIR, sub_path.as_deref()),
+                        mount: None,
                         manifest: Box::new(manifest),
                     },
                     None,
@@ -211,11 +220,17 @@ impl ActionStore {
                 let sub_path = safe_sub_path(path.as_deref().unwrap_or_default(), &written)?;
                 let fetched = self.fetch(owner, repo, git_ref).await?;
                 let (dir, manifest) = load_action(&fetched.dir, sub_path.as_deref(), &written)?;
+                let root = container_action_root(owner, repo, &fetched.sha);
                 Ok((
                     ResolvedAction::Manifest {
                         written,
                         sha: Some(fetched.sha.clone()),
                         dir,
+                        container_dir: join_container_path(&root, sub_path.as_deref()),
+                        mount: Some(ReadOnlyMount {
+                            source: fetched.dir.clone(),
+                            target: root,
+                        }),
                         manifest: Box::new(manifest),
                     },
                     Some(fetched),
@@ -519,6 +534,23 @@ pub fn load_action(
         source,
     })?;
     Ok((dir, manifest))
+}
+
+/// Dónde ve el job el repo de una acción remota en un commit. Una carpeta por commit, igual que
+/// en la caché: dos versiones de la misma acción en un job no se pisan.
+pub fn container_action_root(owner: &str, repo: &str, sha: &str) -> String {
+    format!(
+        "{ACTIONS_DIR}/{}/{}/{sha}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    )
+}
+
+fn join_container_path(base: &str, sub_path: Option<&str>) -> String {
+    match sub_path {
+        Some(sub) if !sub.is_empty() => format!("{base}/{}", sub.trim_end_matches('/')),
+        _ => base.to_owned(),
+    }
 }
 
 /// Los primeros siete caracteres de un commit, como los enseña GitHub.
@@ -916,12 +948,27 @@ mod tests {
     }
 
     #[test]
+    fn remote_actions_live_under_one_folder_per_commit() {
+        assert_eq!(
+            container_action_root("Actions", "Checkout", "abc123"),
+            "/github/actions/actions/checkout/abc123"
+        );
+        assert_eq!(join_container_path("/r", None), "/r");
+        assert_eq!(join_container_path("/r", Some("")), "/r");
+        assert_eq!(join_container_path("/r", Some("sub/dir/")), "/r/sub/dir");
+    }
+
+    #[test]
     fn descriptions_say_what_the_action_is() {
         let manifest = parse_action(NODE_ACTION).unwrap();
         let action = ResolvedAction::Manifest {
             written: "actions/checkout@v4".to_owned(),
             sha: Some("11bd71901bbe5b1630ceea73d27597364c9af683".to_owned()),
             dir: PathBuf::from("/x"),
+            container_dir:
+                "/github/actions/actions/checkout/11bd71901bbe5b1630ceea73d27597364c9af683"
+                    .to_owned(),
+            mount: None,
             manifest: Box::new(manifest),
         };
         assert_eq!(

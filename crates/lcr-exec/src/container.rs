@@ -31,6 +31,8 @@ pub const OWNER_PID_LABEL: &str = "lcr.owner-pid";
 pub const JOB_LABEL: &str = "lcr.job";
 /// Dónde ve el job el checkout del repo (el mismo sitio que usa GitHub en las acciones de Docker).
 pub const WORKSPACE_DIR: &str = "/github/workspace";
+/// Dónde ve el job el código de las acciones remotas, de solo lectura.
+pub const ACTIONS_DIR: &str = "/github/actions";
 
 /// Rutas habituales del socket de Docker (normal y rootless) que un workspace nunca puede contener.
 const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
@@ -125,6 +127,16 @@ pub struct ContainerSpec {
     /// `uid:gid` a quien se devuelve el workspace al acabar el job. Los pasos corren como root y
     /// lo que crean en el checkout es de root: sin esto, el usuario del host no podría borrarlo.
     pub workspace_owner: Option<(u32, u32)>,
+    /// Carpetas del host que el job ve de solo lectura (el código de las acciones).
+    pub read_only_mounts: Vec<ReadOnlyMount>,
+}
+
+/// Una carpeta del host montada de solo lectura dentro del contenedor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlyMount {
+    pub source: PathBuf,
+    /// Ruta absoluta dentro del contenedor.
+    pub target: String,
 }
 
 impl ContainerSpec {
@@ -135,6 +147,7 @@ impl ContainerSpec {
             workspace,
             limits: ResourceLimits::default(),
             workspace_owner: None,
+            read_only_mounts: Vec::new(),
         }
     }
 
@@ -143,6 +156,7 @@ impl ContainerSpec {
     fn create_body(
         &self,
         workspace: &Path,
+        extra: &[ReadOnlyMount],
         owner_pid: u32,
     ) -> Result<ContainerCreateBody, ExecError> {
         self.limits.validate()?;
@@ -168,13 +182,23 @@ impl ContainerSpec {
             init: Some(true),
             // El borrado lo hace `lcr` explícitamente; con auto_remove competirían los dos.
             auto_remove: Some(false),
-            mounts: Some(vec![Mount {
-                target: Some(WORKSPACE_DIR.to_owned()),
-                source: Some(workspace.to_string_lossy().into_owned()),
-                typ: Some(MountType::BIND),
-                read_only: Some(false),
-                ..Default::default()
-            }]),
+            mounts: Some(
+                std::iter::once(Mount {
+                    target: Some(WORKSPACE_DIR.to_owned()),
+                    source: Some(workspace.to_string_lossy().into_owned()),
+                    typ: Some(MountType::BIND),
+                    read_only: Some(false),
+                    ..Default::default()
+                })
+                .chain(extra.iter().map(|mount| Mount {
+                    target: Some(mount.target.clone()),
+                    source: Some(mount.source.to_string_lossy().into_owned()),
+                    typ: Some(MountType::BIND),
+                    read_only: Some(true),
+                    ..Default::default()
+                }))
+                .collect(),
+            ),
             ..Default::default()
         };
         Ok(ContainerCreateBody {
@@ -187,6 +211,42 @@ impl ContainerSpec {
             ..Default::default()
         })
     }
+}
+
+/// Comprueba los montajes de solo lectura igual que el workspace: el socket de Docker no se ve
+/// ni de solo lectura, porque con él se habla con el demonio igual. Los destinos tienen que ser
+/// absolutos y no pisar el workspace.
+fn checked_mounts(mounts: &[ReadOnlyMount]) -> Result<Vec<ReadOnlyMount>, ExecError> {
+    mounts
+        .iter()
+        .map(|mount| {
+            let invalid = |reason: String| ExecError::InvalidWorkspace {
+                path: mount.source.clone(),
+                reason,
+            };
+            let target = Path::new(&mount.target);
+            if !target.is_absolute()
+                || target
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return Err(invalid(format!(
+                    "mount target `{}` must be an absolute path",
+                    mount.target
+                )));
+            }
+            if target.starts_with(WORKSPACE_DIR) || Path::new(WORKSPACE_DIR).starts_with(target) {
+                return Err(invalid(format!(
+                    "mount target `{}` overlaps the workspace",
+                    mount.target
+                )));
+            }
+            Ok(ReadOnlyMount {
+                source: checked_workspace(&mount.source)?,
+                target: mount.target.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Comprueba que el workspace existe, es un directorio y no deja ver el socket de Docker.
@@ -332,7 +392,8 @@ impl Engine {
     /// el error: nunca queda un contenedor a medias.
     pub async fn start(&self, spec: &ContainerSpec) -> Result<JobContainer, ExecError> {
         let workspace = checked_workspace(&spec.workspace)?;
-        let body = spec.create_body(&workspace, std::process::id())?;
+        let mounts = checked_mounts(&spec.read_only_mounts)?;
+        let body = spec.create_body(&workspace, &mounts, std::process::id())?;
         let name = container_name(&spec.job);
         let options = CreateContainerOptionsBuilder::default().name(&name).build();
         let created = self
@@ -780,7 +841,7 @@ mod tests {
     #[test]
     fn body_is_unprivileged_limited_and_labelled() {
         let body = spec()
-            .create_body(Path::new("/home/juan/repo"), 4242)
+            .create_body(Path::new("/home/juan/repo"), &[], 4242)
             .expect("valid body");
         let host = body.host_config.expect("host config");
         assert_eq!(host.privileged, Some(false));
@@ -824,10 +885,63 @@ mod tests {
             let mut spec = spec();
             spec.limits = limits;
             assert!(matches!(
-                spec.create_body(Path::new("/tmp"), 1),
+                spec.create_body(Path::new("/tmp"), &[], 1),
                 Err(ExecError::InvalidLimits(_))
             ));
         }
+    }
+
+    #[test]
+    fn read_only_mounts_are_added_after_the_workspace() {
+        let mounts = [ReadOnlyMount {
+            source: PathBuf::from("/cache/actions/checkout"),
+            target: "/github/actions/checkout".to_owned(),
+        }];
+        let body = spec()
+            .create_body(Path::new("/home/juan/repo"), &mounts, 1)
+            .expect("valid body");
+        let mounts = body
+            .host_config
+            .and_then(|host| host.mounts)
+            .expect("mounts");
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].read_only, Some(false));
+        assert_eq!(mounts[1].read_only, Some(true));
+        assert_eq!(
+            mounts[1].target.as_deref(),
+            Some("/github/actions/checkout")
+        );
+    }
+
+    #[test]
+    fn read_only_mounts_are_checked() {
+        let tmp = std::env::temp_dir();
+        let mount = |target: &str| ReadOnlyMount {
+            source: tmp.clone(),
+            target: target.to_owned(),
+        };
+        assert!(checked_mounts(&[mount("/github/actions/x")]).is_ok());
+        for target in [
+            "relative",
+            "/github/workspace/x",
+            "/github",
+            "/a/../github/workspace",
+        ] {
+            assert!(
+                matches!(
+                    checked_mounts(&[mount(target)]),
+                    Err(ExecError::InvalidWorkspace { .. })
+                ),
+                "{target} should be rejected"
+            );
+        }
+        assert!(
+            checked_mounts(&[ReadOnlyMount {
+                source: PathBuf::from("/definitely/not/here"),
+                target: "/github/actions/x".to_owned(),
+            }])
+            .is_err()
+        );
     }
 
     #[test]
