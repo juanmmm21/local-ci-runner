@@ -5,6 +5,7 @@
 //! contextos que les daría GitHub, con el bucle del job (`if:`, `continue-on-error`,
 //! `timeout-minutes`, cancelación y `outputs`).
 
+pub mod actions;
 pub mod container;
 pub mod context;
 pub mod file_commands;
@@ -14,6 +15,10 @@ pub mod shell;
 pub mod step;
 pub mod workflow_commands;
 
+pub use actions::{
+    ActionError, ActionStore, FetchedRepo, MAX_ACTION_ARCHIVE_BYTES, Resolution, ResolvedAction,
+    load_action, short_sha,
+};
 pub use container::{
     ContainerSpec, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus, JobContainer,
     OutputLine, OutputStream, ResourceLimits, WORKSPACE_DIR,
