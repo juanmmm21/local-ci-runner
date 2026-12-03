@@ -30,6 +30,7 @@ A run goes through the same stages GitHub uses:
 8. **Talk back** through the same channels a step has on GitHub. Before each step `lcr` creates empty `GITHUB_ENV`, `GITHUB_OUTPUT`, `GITHUB_PATH`, `GITHUB_STEP_SUMMARY` and `GITHUB_STATE` files for it inside the container and reads them back afterwards, even when the step failed. They are parsed with the official runner's rules, multi-line `NAME<<DELIMITER` values included: `GITHUB_ENV` becomes a layer between the job's env and each later step's own `env` (`NODE_OPTIONS` is refused, as on GitHub), `GITHUB_OUTPUT` fills `steps.<id>.outputs`, and `GITHUB_PATH` entries go in front of the image's `PATH`, newest first. The output itself is scanned for workflow commands with the same parser GitHub uses (`::group::`, `::debug::`, `::error file=…,line=…::`, `::warning`, `::notice`, `::stop-commands::`, `::echo::`, and the deprecated `::set-output` and `::save-state` with their warning); `::add-mask::` values and secrets become `***` in every later line, group title, annotation and step summary, for the rest of the job. A malformed command file or a disabled command (`::set-env`, `::add-path`) fails the step even when the script exits with 0, exactly as on GitHub, and problem matchers, which only turn compiler output into annotations, are reported as not supported yet instead of silently ignored.
 
 9. **Drive the job** step by step with GitHub's rules. Each step's `if:` is evaluated with the implicit `success()` against the job's status so far, so `failure()`, `always()` and `cancelled()` steps run exactly when they would on GitHub; a step whose `if:`, `env` or script cannot be evaluated fails with the field that broke it, and a step `lcr` cannot run, such as an action, fails as *not supported* with the reason, never as a silent pass. `continue-on-error` keeps `steps.<id>.outcome` as `failure` while turning `conclusion` into `success`. `timeout-minutes` applies per step and per job (360 minutes by default): Docker cannot kill an `exec` from outside, so every step records its PID and, when its time is up or the run is cancelled, its whole process tree is frozen and killed through `/proc`, leaving nothing running in the background. A job that times out or is cancelled still runs its `always()` and `cancelled()` steps within a five-minute grace period, like the official runner, and ends as `timed_out` or `cancelled`. The job's `outputs` are evaluated at the end; one that fails to evaluate is dropped with a warning instead of failing the job. Before the container is removed, everything in the workspace is handed back to the user who owns it, so files that steps created as root can be deleted from the host.
+10. **Fetch actions** the way the official runner does in its *Set up job* stage. Every `owner/repo[/path]@ref` in the job is resolved to a commit and its tarball is downloaded once per commit into `~/.cache/lcr/actions/`; a commit never changes, so it is never fetched again. Tags and branches can move (`v4` does), so they are resolved on every run, but not through the REST API: anonymous API calls are capped at 60 an hour and even a conditional request answered with `304 Not Modified` spends one, which would allow about twenty jobs an hour. Instead `lcr` reads the repository's ref advertisement over git's smart HTTP protocol (what `git ls-remote` does), picks the ref the way `git rev-parse` would (a tag wins over a branch of the same name, and an annotated tag resolves to its commit) and downloads the tarball from `codeload.github.com`; neither counts against the API limit. Only a short commit SHA, which no ref advertises, falls back to the API. Without network, the last commit seen for that version is used with a warning. An action that does not exist fails the job before its container starts, as on GitHub. Local actions (`uses: ./path`) are read from the workspace when their step is reached, because an earlier step may be the one that creates them. Each `action.yml` is parsed into a typed manifest (inputs with their defaults and `required`, outputs, and `runs` for `node12` to `node24`, `composite` and `docker`) with errors that name the field, and paths that would leave the action's folder, including through symlinks, are refused. Running the actions themselves comes next: for now a step with `uses:` says exactly what it is (`actions/checkout@v4 (11d5960) is a JavaScript action (node20)`) and fails as not supported.
 
 The design decisions behind the runner as a whole (interpreting workflows instead of wrapping the official runner, polling the REST API with conditional requests instead of exposing a webhook endpoint from a home network, and reporting through check runs signed by a GitHub App, the only kind of client allowed to write them) are recorded in [`docs/decisions/`](docs/decisions/).
 
@@ -42,11 +43,13 @@ local-ci-runner/
 │   ├── lcr-workflow/             the engine core, pure Rust
 │   │   ├── src/model.rs          typed model of a workflow
 │   │   ├── src/parse.rs          YAML → model, with field-path errors
+│   │   ├── src/action.rs         action.yml → typed manifest (node, composite, docker)
 │   │   ├── src/expr/             ${{ }} values, lexer, parser, evaluator and templates
 │   │   ├── src/matrix.rs         strategy.matrix expansion
 │   │   ├── src/graph.rs          job stages from `needs`, cycle detection
 │   │   └── src/plan.rs           run plan: jobs, check names, runs-on, deferred matrices
 │   ├── lcr-exec/                 job execution in Docker
+│   │   ├── src/actions.rs        resolves `uses:` to a commit, downloads and caches actions
 │   │   ├── src/image.rs          runs-on labels → container images
 │   │   ├── src/container.rs      job container lifecycle, exec with streamed output, file copy
 │   │   ├── src/context.rs        contexts, layered env and prepared run steps (pure)
@@ -59,7 +62,7 @@ local-ci-runner/
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
 │       └── src/run.rs            `lcr run`: matrix combinations, live log, Ctrl+C
 ├── docs/decisions/               architecture decision records
-└── tests/fixtures/               real workflows from public repositories
+└── tests/fixtures/               real workflows and action manifests from public repositories
 ```
 
 ## Requirements and installation
@@ -121,8 +124,9 @@ $ lcr run .github/workflows/ci.yml --job build
 
 ▶ build (ubuntu-latest, plain)
   image catthehacker/ubuntu:act-24.04
+  [lcr] downloaded action `actions/checkout@v4` (11d5960)
   ── Run actions/checkout@v4
-     error: not supported: jobs.build.steps[0].uses: actions (`uses:`) are not run yet
+     error: not supported: jobs.build.steps[0].uses: `actions/checkout@v4` (11d5960) is a JavaScript action (node20), which lcr does not run yet
      ✗ failure (allowed by continue-on-error)
   ── Meta for plain
      ▸ files
@@ -139,7 +143,7 @@ $ lcr run .github/workflows/ci.yml --job build
      status failure
      ✓ success
   ✗ failure in 0.7s
-  unsupported: step 1 `Run actions/checkout@v4`: actions (`uses:`) are not run yet
+  unsupported: step 1 `Run actions/checkout@v4`: `actions/checkout@v4` (11d5960) is a JavaScript action (node20), which lcr does not run yet
   output version=1.0-plain
 
 ▶ build (ubuntu-latest, spicy)
@@ -188,7 +192,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored`. They cover the job loop end to end too: conditions and `continue-on-error`, a step timeout that must leave no process alive, a job timeout and a cancellation that still run their cleanup steps, and files created by steps that the host must be able to delete afterwards. Most use `alpine:3`, a few megabytes, which has no bash and so also exercises the `sh` fallback; one runs bash, `pipefail` and python steps on the real `catthehacker/ubuntu:act-24.04` image (about 570 MB on first pull).
+Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored`. A few also reach GitHub to download real actions (`actions/checkout`, `dtolnay/rust-toolchain`). They cover the job loop end to end too: conditions and `continue-on-error`, a step timeout that must leave no process alive, a job timeout and a cancellation that still run their cleanup steps, files created by steps that the host must be able to delete afterwards, local actions created by an earlier step, and a missing remote action that must fail the job before anything runs. Most use `alpine:3`, a few megabytes, which has no bash and so also exercises the `sh` fallback; one runs bash, `pipefail` and python steps on the real `catthehacker/ubuntu:act-24.04` image (about 570 MB on first pull).
 
 The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: malformed input is always an error value, never a panic, and the expression parser caps nesting depth so hostile input cannot overflow the stack. CI runs the three commands above and then validates its own workflow and every fixture with `lcr check`.
 
@@ -199,6 +203,8 @@ The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: mal
 - **`unrecognized named-value`.** Only GitHub's contexts exist (`github`, `env`, `vars`, `job`, `jobs`, `steps`, `runner`, `secrets`, `strategy`, `matrix`, `needs`, `inputs`); anything else is a typo, and GitHub rejects it too.
 - **`lcr run` refuses a job that `needs` others.** Its `needs` context would hold the results and outputs of jobs that have not run, and running it with an empty one would be pretending. Such jobs run with the scheduler.
 - **A step fails as `not supported`.** The step uses something `lcr` does not execute, such as an action (`uses:`). The job fails at that step on purpose, with the reason in the log and in the summary, rather than reporting a success it did not earn; the workflow itself never needs changing.
+- **`unable to resolve action … rate limit is used up`.** Only actions pinned to a short commit SHA (`@11bd719`) use the REST API, whose anonymous limit is 60 requests an hour. Pin to the full 40-character SHA, a tag or a branch instead; versions seen before keep working from the cache.
+- **`can't find action.yml` for a local action.** `uses: ./path` is read from the workspace when the step starts, so the folder must exist by then, either in the repository or created by an earlier step.
 - **A job shows as `expanded later`.** Its matrix reads `needs.*.outputs`, which only exist after those jobs run. This is expected.
 
 ## License
