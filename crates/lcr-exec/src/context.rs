@@ -13,6 +13,8 @@ use lcr_workflow::expr::{
     evaluate_value, render,
 };
 use lcr_workflow::matrix::Combination;
+use lcr_workflow::needs::Needs;
+use lcr_workflow::plan::{PlanError, strategy_settings};
 use lcr_workflow::{
     ActionManifest, ActionOutput, ActionRef, ActionRuns, BoolOrExpr, CompositeAction, Defaults,
     DockerAction, DockerImage, Env, Job, JobBody, NodeAction, NumberOrExpr, Step, StepAction,
@@ -63,6 +65,9 @@ pub enum StepError {
     /// La acción de un `uses:` no se ha podido leer (no existe, su `action.yml` está mal…).
     #[error("{path}: {message}")]
     Action { path: String, message: String },
+    /// Un campo del job tiene un valor que no vale (`max-parallel: 0`).
+    #[error("{path}: {message}")]
+    Invalid { path: String, message: String },
 }
 
 /// Datos de la ejecución que no dependen del job: lo que GitHub pone en el contexto `github`.
@@ -432,17 +437,33 @@ pub struct JobEnvironment {
     /// El workspace ya es el checkout del repo de la ejecución (`lcr run`): ver
     /// [`JobEnvironment::checkout_skip`].
     local_checkout: bool,
+    /// Cómo acabaron los jobs anteriores, para el `if:` del job.
+    needs_status: JobStatus,
 }
 
 impl JobEnvironment {
     /// Prepara el job `job_id` del workflow. `vars` es el contexto de variables de configuración
-    /// del repo (vacío si no hay).
+    /// del repo (vacío si no hay). Para un job sin `needs`; los demás, con
+    /// [`JobEnvironment::with_needs`].
     pub fn new(
         workflow: &Workflow,
         job_id: &str,
         matrix: Option<&MatrixPosition>,
         run: &RunInfo,
         vars: &IndexMap<String, String>,
+    ) -> Result<Self, StepError> {
+        Self::with_needs(workflow, job_id, matrix, run, vars, &Needs::default())
+    }
+
+    /// Como [`JobEnvironment::new`], con lo que dejaron los jobs de los que depende: el contexto
+    /// `needs` (lo ven el `env` del job y sus pasos) y el estado para su `if:`.
+    pub fn with_needs(
+        workflow: &Workflow,
+        job_id: &str,
+        matrix: Option<&MatrixPosition>,
+        run: &RunInfo,
+        vars: &IndexMap<String, String>,
+        needs: &Needs,
     ) -> Result<Self, StepError> {
         let job = workflow
             .jobs
@@ -489,9 +510,8 @@ impl JobEnvironment {
         let strategy = strategy_context(&job, matrix, &contexts)?;
         contexts.insert("strategy", strategy);
         contexts.insert("job", job_context(JobStatus::Success));
-        // `needs` lo rellena el planificador (Fase 4); un job sin `needs` lo ve vacío, como en
-        // GitHub.
-        contexts.insert("needs", ExprValue::Object(IndexMap::new()));
+        // Un job sin `needs` lo ve vacío, como en GitHub.
+        contexts.insert("needs", needs.context());
 
         let mut env = Env::new();
         render_env_layer(&workflow.env, &mut env, &contexts, None, |key| {
@@ -536,6 +556,7 @@ impl JobEnvironment {
             workspace: None,
             github_token: None,
             local_checkout: false,
+            needs_status: needs.status,
         })
     }
 
@@ -700,6 +721,7 @@ impl JobEnvironment {
             workspace: self.workspace.clone(),
             github_token: self.github_token.clone(),
             local_checkout: self.local_checkout,
+            needs_status: self.needs_status,
         };
         Ok(CompositeStep {
             name,
@@ -1377,7 +1399,10 @@ impl JobEnvironment {
 
     /// Evalúa el `if:` del job (sin él, solo corre si todo va bien).
     pub fn job_condition(&self) -> Result<bool, StepError> {
-        let eval = EvalEnv::new(&self.contexts);
+        let eval = EvalEnv {
+            status: self.needs_status,
+            ..EvalEnv::new(&self.contexts)
+        };
         evaluate_condition(self.job.if_condition.as_deref(), &eval).map_err(|source| {
             StepError::Expr {
                 path: format!("jobs.{}.if", self.job.id),
@@ -2088,38 +2113,34 @@ fn strategy_context(
     contexts: &Contexts,
 ) -> Result<ExprValue, StepError> {
     let (index, total) = matrix.map_or((0, 1), |position| (position.index, position.total));
-    let (fail_fast, max_parallel) = match &job.strategy {
-        Some(strategy) => {
-            let eval = EvalEnv::new(contexts);
-            let fail_fast = match &strategy.fail_fast {
-                BoolOrExpr::Literal(flag) => *flag,
-                BoolOrExpr::Expr(text) => evaluate_value(text, &eval)
-                    .map_err(|source| StepError::Expr {
-                        path: format!("jobs.{}.strategy.fail-fast", job.id),
-                        source,
-                    })?
-                    .is_truthy(),
-            };
-            // Sin `max-parallel`, GitHub pone el total de combinaciones.
-            let max_parallel = match &strategy.max_parallel {
-                Some(NumberOrExpr::Literal(number)) => *number,
-                Some(NumberOrExpr::Expr(text)) => evaluate_value(text, &eval)
-                    .map_err(|source| StepError::Expr {
-                        path: format!("jobs.{}.strategy.max-parallel", job.id),
-                        source,
-                    })?
-                    .to_number(),
-                None => total as f64,
-            };
-            (fail_fast, max_parallel)
-        }
-        None => (true, 1.0),
+    let settings = strategy_settings(job, contexts).map_err(|error| match error {
+        PlanError::Expr { field, source, .. } => StepError::Expr {
+            path: format!("jobs.{}.{field}", job.id),
+            source,
+        },
+        PlanError::Invalid { field, message, .. } => StepError::Invalid {
+            path: format!("jobs.{}.{field}", job.id),
+            message,
+        },
+        other => StepError::Invalid {
+            path: format!("jobs.{}.strategy", job.id),
+            message: other.to_string(),
+        },
+    })?;
+    // Sin `max-parallel`, GitHub pone el total de combinaciones; un job sin matriz, 1.
+    let max_parallel = match (&job.strategy, settings.max_parallel) {
+        (Some(_), Some(limit)) => limit,
+        (Some(_), None) => total,
+        (None, _) => 1,
     };
     Ok(ExprValue::Object(IndexMap::from([
-        ("fail-fast".to_owned(), ExprValue::Bool(fail_fast)),
+        ("fail-fast".to_owned(), ExprValue::Bool(settings.fail_fast)),
         ("job-index".to_owned(), ExprValue::Number(index as f64)),
         ("job-total".to_owned(), ExprValue::Number(total as f64)),
-        ("max-parallel".to_owned(), ExprValue::Number(max_parallel)),
+        (
+            "max-parallel".to_owned(),
+            ExprValue::Number(max_parallel as f64),
+        ),
     ])))
 }
 
@@ -2128,6 +2149,8 @@ fn job_context(status: JobStatus) -> ExprValue {
         JobStatus::Success => "success",
         JobStatus::Failure => "failure",
         JobStatus::Cancelled => "cancelled",
+        // Solo existe en el `if:` del job, antes de que haya `job.status`.
+        JobStatus::Skipped => "skipped",
     };
     ExprValue::Object(IndexMap::from([(
         "status".to_owned(),
@@ -3030,6 +3053,64 @@ jobs:
         let plain = job_env(CONTROL, "plain");
         assert!(!plain.job_condition().expect("if"));
         assert_eq!(plain.job_timeout().expect("default"), DEFAULT_JOB_TIMEOUT);
+    }
+
+    #[test]
+    fn needs_reach_the_job_env_its_steps_and_its_if() {
+        use lcr_workflow::needs::{NeedOutcome, NeedResult};
+        let workflow = parse_workflow(
+            r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps: [{ run: "true" }]
+  deploy:
+    needs: build
+    if: failure()
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - run: echo "${{ needs.build.result }}"
+"#,
+        )
+        .expect("valid workflow");
+        let mut needs = Needs {
+            direct: IndexMap::from([(
+                "build".to_owned(),
+                NeedOutcome {
+                    result: NeedResult::Failure,
+                    outputs: IndexMap::from([("version".to_owned(), "2.0.0".to_owned())]),
+                },
+            )]),
+            status: JobStatus::Failure,
+        };
+        let env = JobEnvironment::with_needs(
+            &workflow,
+            "deploy",
+            None,
+            &run_info(),
+            &IndexMap::new(),
+            &needs,
+        )
+        .expect("job environment");
+        assert!(env.job_condition().expect("if"));
+        let step = prepare(&env, 0);
+        assert_eq!(step.env["VERSION"], "2.0.0");
+        assert!(script(&step).contains("echo \"failure\""));
+
+        needs.status = JobStatus::Skipped;
+        let skipped = JobEnvironment::with_needs(
+            &workflow,
+            "deploy",
+            None,
+            &run_info(),
+            &IndexMap::new(),
+            &needs,
+        )
+        .expect("job environment");
+        assert!(!skipped.job_condition().expect("if"));
     }
 
     #[test]

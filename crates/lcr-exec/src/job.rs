@@ -604,9 +604,10 @@ async fn drive(
         status,
         results,
         mut messages,
+        masker,
         ..
     } = driver;
-    let (outputs, errors) = job.job_outputs(&top.steps_state, status);
+    let (mut outputs, errors) = job.job_outputs(&top.steps_state, status);
     for error in errors {
         job_message(
             &mut messages,
@@ -615,13 +616,30 @@ async fn drive(
             format!("job output skipped: {error}"),
         );
     }
+    // Las salidas llegan a otros jobs por `needs` (y a GitHub): una con un secreto no sale,
+    // igual que en el runner oficial.
+    let secret_outputs: Vec<String> = outputs
+        .iter()
+        .filter(|(_, value)| masker.mask(value) != **value)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in secret_outputs {
+        outputs.shift_remove(&key);
+        job_message(
+            &mut messages,
+            on_event,
+            AnnotationLevel::Warning,
+            format!("job output `{key}` skipped: it contains a secret"),
+        );
+    }
     let conclusion = match (stop, status) {
         (Stop::Cancelling { timed_out: true } | Stop::Halted { timed_out: true }, _) => {
             JobConclusion::TimedOut
         }
         (_, JobStatus::Cancelled) => JobConclusion::Cancelled,
         (_, JobStatus::Failure) => JobConclusion::Failure,
-        (_, JobStatus::Success) => JobConclusion::Success,
+        // `Skipped` solo existe en el `if:` del job; los pasos nunca lo dejan así.
+        (_, JobStatus::Success | JobStatus::Skipped) => JobConclusion::Success,
     };
     Ok(JobResult {
         conclusion,
