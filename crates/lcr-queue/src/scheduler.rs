@@ -273,7 +273,7 @@ impl<'w> Scheduler<'w> {
         self.cancelled = true;
         let all: Vec<UnitId> = self.units.iter().map(|unit| unit.id).collect();
         for id in all {
-            self.stop_unit(id, "not started: the run was cancelled");
+            self.stop_unit(id, "cancelled before it started: the run was cancelled");
         }
         let job_ids: Vec<String> = self.jobs.keys().cloned().collect();
         for job_id in job_ids {
@@ -315,7 +315,7 @@ impl<'w> Scheduler<'w> {
                 &contexts,
                 needs,
                 JobConclusion::Cancelled,
-                "not started: the run was cancelled".to_owned(),
+                "cancelled before it started: the run was cancelled".to_owned(),
             ),
             Ok(None) => self.conclude_job(
                 job,
@@ -552,7 +552,7 @@ fn need_result(conclusion: JobConclusion) -> NeedResult {
 fn skip_reason(job: &Job) -> String {
     match &job.if_condition {
         Some(condition) => format!("skipped: `if: {}` is false", condition.trim()),
-        None => "skipped: a job it needs did not succeed".to_owned(),
+        None => "skipped: a job it needs did not succeed (no `if:` means `success()`)".to_owned(),
     }
 }
 
