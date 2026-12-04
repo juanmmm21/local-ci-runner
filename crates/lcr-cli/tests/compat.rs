@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use lcr_exec::JobConclusion;
+use lcr_queue::{Status, Store};
+
 /// Lo que se espera de un job.
 enum Expect {
     /// Todas sus combinaciones pasan.
@@ -94,16 +97,40 @@ fn clone_at(repo: &str, sha: &str, job: &str) -> PathBuf {
     dir
 }
 
+/// Conclusión de la última ejecución guardada y, por job, su estado y cuántas líneas de log tiene.
+fn recorded(state_db: &Path) -> (Option<JobConclusion>, Vec<(Status, usize)>) {
+    let store = Store::open(state_db).expect("history opens");
+    let runs = store.recent_runs(1).expect("runs");
+    let run = runs.first().expect("the run is in the history");
+    let jobs = store
+        .jobs(run.id)
+        .expect("jobs")
+        .into_iter()
+        .map(|job| (job.status, store.job_log(job.id).expect("log").len()))
+        .collect();
+    (run.conclusion, jobs)
+}
+
 fn run(case: &Case) {
     let workspace = clone_at(case.repo, case.sha, case.job);
+    // Historial propio de la prueba, para no mezclarlo con el de verdad.
+    let state_db = workspace.with_extension("db");
     let output = Command::new(env!("CARGO_BIN_EXE_lcr"))
         .arg("run")
         .arg(fixtures_dir().join(case.fixture))
         .args(["--job", case.job, "--ref", "refs/heads/main", "--workspace"])
         .arg(&workspace)
+        .arg("--state-db")
+        .arg(&state_db)
         .output()
         .expect("lcr runs");
     let removed = std::fs::remove_dir_all(&workspace);
+    let history = recorded(&state_db);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = state_db.clone().into_os_string();
+        path.push(suffix);
+        let _ = std::fs::remove_file(path);
+    }
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -120,9 +147,20 @@ fn run(case: &Case) {
         log.contains(SKIPPED_CHECKOUT),
         "{name}: actions/checkout was not skipped\n{tail}"
     );
+    let (run_conclusion, jobs) = history;
+    assert!(
+        jobs.iter()
+            .all(|(status, lines)| *status == Status::Completed && *lines > 0),
+        "{name}: the history has unfinished jobs or empty logs: {jobs:?}"
+    );
     match case.expect {
         Expect::Success => {
             assert!(output.status.success(), "{name}: expected success\n{tail}");
+            assert_eq!(
+                run_conclusion,
+                Some(JobConclusion::Success),
+                "{name}: history"
+            );
         }
         Expect::Failure(reasons) => {
             assert!(
@@ -132,6 +170,11 @@ fn run(case: &Case) {
             for reason in reasons {
                 assert!(log.contains(reason), "{name}: missing `{reason}`\n{tail}");
             }
+            assert_eq!(
+                run_conclusion,
+                Some(JobConclusion::Failure),
+                "{name}: history"
+            );
         }
     }
     removed.expect("clone removed");
