@@ -1,0 +1,21 @@
+//! Estado persistente de `local-ci-runner`: ejecuciones, jobs, pasos y logs en SQLite.
+//!
+//! La base de datos sobrevive a reinicios: un `lcr` que arranca llama a
+//! [`Store::recover_interrupted`] y los jobs que se quedaron «en curso» con su proceso ya muerto
+//! se cierran como fallidos por interrupción. Los secretos nunca llegan aquí: el log que se
+//! guarda es el que ya viene enmascarado de `lcr-exec`.
+
+mod error;
+mod model;
+mod recorder;
+mod schema;
+mod store;
+
+pub use error::QueueError;
+pub use model::{
+    JobId, NewJob, NewRun, Recovery, RunId, Status, StepId, StoredJob, StoredLogLine, StoredRun,
+    StoredStep, conclude_run,
+};
+pub use recorder::JobRecorder;
+pub use schema::SCHEMA_VERSION;
+pub use store::{DB_FILE_NAME, Store, default_path};

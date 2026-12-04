@@ -1,0 +1,20 @@
+[package]
+name = "lcr-queue"
+description = "Persistent state of local-ci-runner: runs, jobs, steps and logs in SQLite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lcr-exec.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+indexmap.workspace = true
