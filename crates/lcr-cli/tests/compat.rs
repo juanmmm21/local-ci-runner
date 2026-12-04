@@ -5,7 +5,7 @@
 //! Necesita Docker y red, y tarda (compila Rust, instala Python, Node y Go):
 //! `cargo test -p lcr-cli --test compat -- --ignored --test-threads 1`.
 //!
-//! Los jobs con `needs` quedan fuera: los corre el planificador (Fase 4), no `lcr run`.
+//! Cada caso corre un job con `--job`; ninguno de los elegidos tiene `needs`, así que corre solo.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
