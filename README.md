@@ -43,6 +43,7 @@ The design decisions behind the runner as a whole (interpreting workflows instea
 
 16. **Use the local checkout as it is.** In `lcr run` the workspace already holds the repository at the commit being tested, so an `actions/checkout` of that same repository and commit is skipped with a line in the log saying why, and its `ref` and `commit` outputs are still set. This is what lets real workflows run untouched without handing them any token. Anything the local copy cannot stand in for (another repository or ref, a sub-path, submodules, LFS) runs the real action, and once a job has its own token every checkout runs as on GitHub.
 17. **Explain failures that come from the runner rather than the project.** When a step fails, its output is checked for causes that point at the environment: a command or shared library the image lacks, or a tool trying to reach a Docker daemon. The log then gets an annotation that says so, instead of leaving a bare `command not found` to decode.
+18. **Keep a history that survives restarts.** Runs, jobs, steps and every log line are stored in SQLite (the `lcr-queue` crate, `rusqlite` with a bundled SQLite) as they happen, not when the job ends, so whatever a step printed before a crash or a power cut is still there. The log is stored already masked, so secrets never reach the database. Every job records the PID of the `lcr` process running it; when `lcr` starts, jobs left *in progress* by a process that no longer exists are closed as failed with an error annotation saying why, their unfinished step as cancelled, and the queued jobs of a run tied to that process as cancelled. The schema is versioned with `PRAGMA user_version` and migrated forward in transactions, and a database written by a newer `lcr` is refused instead of being damaged. The database runs in WAL mode, so the history can be read while another `lcr` writes to it.
 
 ## Architecture
 
@@ -77,8 +78,14 @@ local-ci-runner/
 │   │   ├── src/time.rs           protobuf timestamps (RFC 3339) without a date crate
 │   │   ├── src/blob.rs           Put Block List parsing
 │   │   └── src/token.rs          per-job runtime tokens
+│   ├── lcr-queue/                persistent state in SQLite
+│   │   ├── src/schema.rs         versioned migrations
+│   │   ├── src/store.rs          runs and jobs with their state transitions, recovery after a crash
+│   │   ├── src/recorder.rs       live recording of steps and log lines from the job loop
+│   │   └── src/model.rs          ids, statuses and GitHub's rule for a run's conclusion
 │   └── lcr-cli/                  the `lcr` binary
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
+│       ├── src/history.rs        saves each `lcr run` in the history database
 │       └── src/run.rs            `lcr run`: matrix combinations, live log, Ctrl+C
 ├── docs/decisions/               architecture decision records
 └── tests/fixtures/               real workflows and action manifests from public repositories
@@ -86,7 +93,7 @@ local-ci-runner/
 
 ## Requirements and installation
 
-- Rust 1.88 or newer (edition 2024).
+- Rust 1.88 or newer (edition 2024) and a C compiler: SQLite is built from source and linked in.
 - For `lcr run`: a Docker daemon the current user can reach, and `git`.
 
 ```bash
@@ -177,6 +184,8 @@ Each job works on its own copy of the checkout: a `git clone` of the current com
 
 Groups print as headings, annotations with their file and line, and `::debug::` lines only with `--debug`. Ctrl+C cancels the job the way GitHub's cancel button does: the running step is killed, `always()` and `cancelled()` steps still run, and the container is removed; a second Ctrl+C quits at once, and the next `lcr run` removes anything left behind. The exit status is non-zero if any job did not succeed, unless the job has `continue-on-error`.
 
+Every run is saved, with its jobs, steps and full masked log, in `$XDG_STATE_HOME/lcr/lcr.db` (by default `~/.local/state/lcr/lcr.db`); `--state-db PATH` uses another database and `--no-history` saves nothing. If an earlier `lcr run` was killed in the middle of a job, the next one marks that job as failed and says so. A database that cannot be opened never stops a run: `lcr` warns and runs the job without history.
+
 ## Programmatic use
 
 `lcr-workflow` works as a library on its own:
@@ -217,7 +226,7 @@ The results service is tested over real HTTP on `127.0.0.1` as part of the norma
 
 The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: malformed input is always an error value, never a panic, and the expression parser caps nesting depth so hostile input cannot overflow the stack. CI runs the three commands above and then validates its own workflow and every fixture with `lcr check`.
 
-The compatibility suite runs the real workflows in `tests/fixtures`, unchanged, against pinned clones of their public repositories: `cargo test -p lcr-cli --test compat -- --ignored --test-threads 1`. Python with a version matrix, Go with the race detector, Rust with `actions/cache` or `Swatinem/rust-cache`, and Node with the npm cache all pass as they do on GitHub. The jobs that cannot pass are pinned down too, each with the explanation `lcr` gives: macOS matrix entries, a step that needs Docker inside the job, and two tools GitHub's image preinstalls and `act-24.04` does not.
+The compatibility suite runs the real workflows in `tests/fixtures`, unchanged, against pinned clones of their public repositories: `cargo test -p lcr-cli --test compat -- --ignored --test-threads 1`. Python with a version matrix, Go with the race detector, Rust with `actions/cache` or `Swatinem/rust-cache`, and Node with the npm cache all pass as they do on GitHub. The jobs that cannot pass are pinned down too, each with the explanation `lcr` gives: macOS matrix entries, a step that needs Docker inside the job, and two tools GitHub's image preinstalls and `act-24.04` does not. Each case also checks that the run landed in its history database, completed, with the right conclusion and a log for every job.
 
 ## Troubleshooting
 
