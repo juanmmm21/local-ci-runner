@@ -1046,7 +1046,9 @@ version = "0.1.0"
 dependencies = [
  "indexmap",
  "lcr-exec",
+ "lcr-workflow",
  "rusqlite",
+ "serde_json",
  "thiserror",
 ]
 

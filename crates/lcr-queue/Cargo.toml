@@ -10,6 +10,8 @@ rust-version.workspace = true
 
 [dependencies]
 lcr-exec.workspace = true
+lcr-workflow.workspace = true
+indexmap.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror.workspace = true
 
@@ -17,4 +19,4 @@ thiserror.workspace = true
 workspace = true
 
 [dev-dependencies]
-indexmap.workspace = true
+serde_json.workspace = true

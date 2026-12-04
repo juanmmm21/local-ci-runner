@@ -1,4 +1,5 @@
-//! Estado persistente de `local-ci-runner`: ejecuciones, jobs, pasos y logs en SQLite.
+//! Estado persistente de `local-ci-runner`: ejecuciones, jobs, pasos y logs en SQLite, y el
+//! planificador que decide qué jobs de una ejecución corren y cuándo ([`Scheduler`]).
 //!
 //! La base de datos sobrevive a reinicios: un `lcr` que arranca llama a
 //! [`Store::recover_interrupted`] y los jobs que se quedaron «en curso» con su proceso ya muerto
@@ -8,6 +9,7 @@
 mod error;
 mod model;
 mod recorder;
+mod scheduler;
 mod schema;
 mod store;
 
@@ -17,6 +19,7 @@ pub use model::{
     StoredStep, conclude_run,
 };
 pub use recorder::JobRecorder;
+pub use scheduler::{Decision, Limits, ScheduleError, Scheduler, Unit, UnitId};
 pub use schema::SCHEMA_VERSION;
 pub use store::{DB_FILE_NAME, Store, default_path};
 
