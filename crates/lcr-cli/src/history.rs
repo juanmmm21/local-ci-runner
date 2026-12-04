@@ -13,13 +13,12 @@ pub struct History {
     store: Store,
     path: PathBuf,
     run: RunId,
-    jobs: Vec<JobId>,
 }
 
 impl History {
     /// Abre la base de datos, cierra lo que dejó a medias un `lcr` que ya no corre y apunta la
-    /// ejecución con sus jobs en cola, en el mismo orden que `jobs`.
-    pub fn open(path: Option<&Path>, run: &NewRun, jobs: &[NewJob]) -> Option<Self> {
+    /// ejecución. Sus jobs se apuntan según el planificador los pone en cola.
+    pub fn open(path: Option<&Path>, run: &NewRun) -> Option<Self> {
         let path = match path.map(Path::to_owned).or_else(default_path) {
             Some(path) => path,
             None => {
@@ -29,7 +28,7 @@ impl History {
                 return None;
             }
         };
-        match Self::try_open(path, run, jobs) {
+        match Self::try_open(path, run) {
             Ok(history) => Some(history),
             Err(error) => {
                 eprintln!("warning: no history for this run: {error}");
@@ -38,7 +37,7 @@ impl History {
         }
     }
 
-    fn try_open(path: PathBuf, run: &NewRun, jobs: &[NewJob]) -> Result<Self, QueueError> {
+    fn try_open(path: PathBuf, run: &NewRun) -> Result<Self, QueueError> {
         let store = Store::open(&path)?;
         let recovery = store.recover_interrupted()?;
         let interrupted = recovery.interrupted_jobs.len();
@@ -48,21 +47,29 @@ impl History {
             );
         }
         let id = store.create_run(run)?;
-        let jobs = jobs
-            .iter()
-            .map(|job| store.add_job(id, job))
-            .collect::<Result<_, _>>()?;
         Ok(Self {
             store,
             path,
             run: id,
-            jobs,
         })
     }
 
-    /// Pasa el job `index` a «en curso» y da con qué ir guardando sus eventos.
-    pub fn start(&self, index: usize) -> Option<LiveJob<'_>> {
-        let job = *self.jobs.get(index)?;
+    /// Apunta un job en cola. `None` si no se puede: ese job se queda fuera del historial.
+    pub fn add_job(&self, job: &NewJob) -> Option<JobId> {
+        match self.store.add_job(self.run, job) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                eprintln!(
+                    "warning: the history will miss the job `{}`: {error}",
+                    job.name
+                );
+                None
+            }
+        }
+    }
+
+    /// Pasa el job a «en curso» y da con qué ir guardando sus eventos.
+    pub fn start(&self, job: JobId) -> Option<LiveJob<'_>> {
         match self.store.start_job(job) {
             Ok(recorder) => Some(LiveJob {
                 recorder: Some(recorder),
@@ -74,16 +81,8 @@ impl History {
         }
     }
 
-    /// Cierra el job `index` con su resultado, o como fallido con el error del runner.
-    pub fn finish(
-        &self,
-        index: usize,
-        live: Option<LiveJob<'_>>,
-        result: Result<&JobResult, &str>,
-    ) {
-        let Some(&job) = self.jobs.get(index) else {
-            return;
-        };
+    /// Cierra el job con su resultado, o como fallido con el error del runner.
+    pub fn finish(&self, job: JobId, live: Option<LiveJob<'_>>, result: Result<&JobResult, &str>) {
         if live.is_none() {
             return;
         }
@@ -95,14 +94,12 @@ impl History {
     }
 
     /// Cierra un job que no llegó a arrancar, con el motivo en su log.
-    pub fn not_started(&self, index: usize, conclusion: JobConclusion, reason: &str) {
-        if let Some(&job) = self.jobs.get(index) {
-            warn_on(self.store.complete_unstarted_job(
-                job,
-                conclusion,
-                Some(&LogEntry::Runner(reason.to_owned())),
-            ));
-        }
+    pub fn not_started(&self, job: JobId, conclusion: JobConclusion, reason: &str) {
+        warn_on(self.store.complete_unstarted_job(
+            job,
+            conclusion,
+            Some(&LogEntry::Runner(reason.to_owned())),
+        ));
     }
 
     /// Cierra la ejecución y dice dónde ha quedado.

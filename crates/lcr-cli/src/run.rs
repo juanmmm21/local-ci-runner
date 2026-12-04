@@ -1,21 +1,24 @@
-//! `lcr run`: ejecuta un job de un workflow sobre el checkout local, en Docker, pintando su log
+//! `lcr run`: ejecuta un workflow (o un job y los que necesita) sobre el checkout local, en
+//! Docker, con el planificador de `lcr-queue` decidiendo qué corre y cuándo, y pintando el log
 //! en directo.
 
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use indexmap::IndexMap;
 use lcr_exec::{
-    ActionStore, ActionsRuntime, Annotation, AnnotationLevel, CancelHandle, ContainerSpec, Engine,
-    ImageMap, ImageStatus, JobConclusion, JobEnvironment, JobEvent, JobResult, LogEntry,
-    MatrixPosition, OutputStream, RunInfo, StepConclusion, StepResult, run_job,
+    ActionStore, ActionsRuntime, Annotation, AnnotationLevel, CancelHandle, CancelToken,
+    ContainerSpec, Engine, ImageMap, ImageStatus, JobConclusion, JobEnvironment, JobEvent,
+    JobResult, LogEntry, OutputStream, RunInfo, StepConclusion, StepResult, run_job,
 };
-use lcr_queue::{NewJob, NewRun};
+use lcr_queue::{Decision, JobId, Limits, NewJob, NewRun, Scheduler, Unit, UnitId};
 use lcr_results::{JobGrant, ResultsServer};
 use lcr_workflow::Workflow;
 use lcr_workflow::expr::{Contexts, ExprValue};
-use lcr_workflow::plan::{PlanEntry, PlannedJob, plan_job};
 use serde_json::{Value as JsonValue, json};
 
 use crate::checkout::{Checkout, copy_checkout, inspect};
@@ -27,7 +30,8 @@ const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 #[derive(Debug, Clone)]
 pub struct RunArgs {
     pub file: PathBuf,
-    pub job: String,
+    /// `None` para el workflow entero; si no, ese job y los que necesita.
+    pub job: Option<String>,
     pub event: String,
     pub git_ref: Option<String>,
     pub images: Vec<String>,
@@ -35,6 +39,8 @@ pub struct RunArgs {
     pub bind: bool,
     pub debug: bool,
     pub inputs: Vec<String>,
+    /// Jobs a la vez como mucho; `None` para el valor por defecto ([`default_max_jobs`]).
+    pub max_jobs: Option<usize>,
     /// `None` para no guardar historial.
     pub history: Option<HistoryTarget>,
 }
@@ -46,6 +52,14 @@ pub enum HistoryTarget {
     Path(PathBuf),
 }
 
+/// Cada job se queda por defecto con 2 CPU (ADR 0002): la mitad de los núcleos da para correr
+/// varios sin ahogar el PC, y con 4 a la vez ya son 32 GiB de memoria como tope.
+pub fn default_max_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|cores| (cores.get() / 2).clamp(1, 4))
+        .unwrap_or(1)
+}
+
 pub fn run(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -54,33 +68,37 @@ pub fn run(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     runtime.block_on(run_async(workflow, args))
 }
 
+/// Lo que comparten todos los jobs de la ejecución.
+struct Shared<'a> {
+    workflow: &'a Workflow,
+    args: &'a RunArgs,
+    image_map: &'a ImageMap,
+    engine: &'a Engine,
+    actions: &'a ActionStore,
+    run: &'a RunInfo,
+    workspace: &'a Path,
+    checkout: Option<&'a Checkout>,
+    results: Option<&'a ResultsServer>,
+    history: Option<&'a History>,
+    /// Con varios jobs a la vez sus logs se mezclan: cada línea lleva el nombre del job.
+    prefixed: bool,
+}
+
+/// Cómo acabó un job que se lanzó.
+enum UnitEnd {
+    Ran(JobResult),
+    /// No se pudo correr; el motivo ya está en su log.
+    NotRun,
+    /// Docker o el runner fallaron: el job cuenta como fallido y se avisa al final.
+    RunnerError(String),
+}
+
 async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     let mut image_map = ImageMap::github_hosted();
     for spec in &args.images {
         image_map
             .apply_override(spec)
             .map_err(|error| format!("--image: {error}"))?;
-    }
-    let job = workflow.jobs.get(&args.job).ok_or_else(|| {
-        let ids: Vec<&str> = workflow.jobs.keys().map(String::as_str).collect();
-        format!(
-            "job `{}` does not exist; this workflow has: {}",
-            args.job,
-            ids.join(", ")
-        )
-    })?;
-    // Sin planificador no hay `needs` de verdad (resultados y salidas): correrlo con el contexto
-    // vacío sería fingir.
-    if !job.needs.is_empty() {
-        return Err(format!(
-            "job `{}` needs {}: jobs that depend on other jobs run with the scheduler, not alone",
-            args.job,
-            job.needs
-                .iter()
-                .map(|need| format!("`{need}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
     }
 
     let workspace = args
@@ -99,8 +117,20 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     };
     let inputs = parse_inputs(&args.inputs)?;
     let run = run_info(workflow, args, &workspace, checkout.as_ref(), &inputs);
+    let max_jobs = args.max_jobs.unwrap_or_else(default_max_jobs);
+    if args.bind && max_jobs > 1 && workflow_runs_several(workflow, args.job.as_deref()) {
+        // Con `--bind` todos los jobs escriben en la misma carpeta: a la vez se pisarían.
+        println!("[lcr] --bind: jobs run one at a time on the same directory");
+    }
+    let max_jobs = if args.bind { 1 } else { max_jobs };
+    let mut scheduler = Scheduler::new(
+        workflow,
+        base_contexts(&run, &inputs),
+        args.job.as_deref(),
+        Limits { max_jobs },
+    )
+    .map_err(|error| error.to_string())?;
 
-    let planned = planned_jobs(job, &run, &inputs)?;
     let actions_root = ActionStore::default_root()
         .ok_or_else(|| "cannot find a cache directory for actions: set HOME".to_owned())?;
     let actions = ActionStore::new(actions_root).map_err(|error| error.to_string())?;
@@ -117,25 +147,17 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             HistoryTarget::Default => None,
             HistoryTarget::Path(path) => Some(path.as_path()),
         };
-        let jobs: Vec<NewJob> = planned
-            .iter()
-            .map(|planned| NewJob {
-                job_key: args.job.clone(),
-                name: planned.name.clone(),
-                runs_on: planned.runs_on.join(", "),
-            })
-            .collect();
-        History::open(path, &new_run(&run, &args.file, &workspace), &jobs)
+        History::open(path, &new_run(&run, &args.file, &workspace))
     });
     let results = start_results(&engine).await;
 
-    let (handle, token) = CancelHandle::new();
+    let (interrupt_tx, mut interrupts) = tokio::sync::mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             eprintln!(
-                "\ncancelling: steps with always() or cancelled() still run (Ctrl+C again to quit now)"
+                "\ncancelling: steps and jobs with always() or cancelled() still run (Ctrl+C again to quit now)"
             );
-            handle.cancel();
+            let _ = interrupt_tx.send(());
             if tokio::signal::ctrl_c().await.is_ok() {
                 // Los contenedores que queden los borra `remove_orphans` en la siguiente ejecución.
                 std::process::exit(130);
@@ -143,130 +165,38 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         }
     });
 
-    let total = planned.len();
-    let mut failed = 0usize;
-    for (index, planned) in planned.into_iter().enumerate() {
-        if token.is_cancelled() {
-            println!("\n▶ {}  not started: the run was cancelled", planned.name);
-            if let Some(history) = &history {
-                history.not_started(
-                    index,
-                    JobConclusion::Cancelled,
-                    "not started: the run was cancelled",
-                );
-            }
-            failed += 1;
-            continue;
-        }
-        println!("\n▶ {}", planned.name);
-        let image = match image_map.resolve(&planned.runs_on) {
-            Ok(image) => image.to_owned(),
-            Err(reason) => {
-                println!("  unsupported: {reason}");
-                if let Some(history) = &history {
-                    history.not_started(
-                        index,
-                        JobConclusion::Failure,
-                        &format!("unsupported: {reason}"),
-                    );
-                }
-                failed += 1;
-                continue;
-            }
-        };
-        println!("  image {image}");
-        if engine
-            .ensure_image(&image)
-            .await
-            .map_err(|error| error.to_string())?
-            == ImageStatus::Pulled
-        {
-            println!("  pulled {image}");
-        }
+    let shared = Shared {
+        workflow,
+        args,
+        image_map: &image_map,
+        engine: &engine,
+        actions: &actions,
+        run: &run,
+        workspace: &workspace,
+        checkout: checkout.as_ref(),
+        results: results.as_ref(),
+        history: history.as_ref(),
+        prefixed: max_jobs > 1 && workflow_runs_several(workflow, args.job.as_deref()),
+    };
+    let runner_errors = drive(&mut scheduler, &shared, &mut interrupts).await;
 
-        let position = planned.matrix.clone().map(|combination| MatrixPosition {
-            combination,
-            index,
-            total,
-        });
-        let mut environment = JobEnvironment::new(
-            workflow,
-            &args.job,
-            position.as_ref(),
-            &run,
-            &IndexMap::new(),
-        )
-        .map_err(|error| error.to_string())?;
-        // Se revoca al soltarlo, al acabar el job.
-        let access = match &results {
-            Some(server) => match server.grant(job_grant(&run)) {
-                Ok(access) => Some(access),
-                Err(error) => {
-                    println!("  [lcr] no cache or artifacts for this job: {error}");
-                    None
-                }
-            },
-            None => None,
-        };
-        // El workspace es el checkout local: un `actions/checkout` del mismo repo no se corre
-        // (ADR 0008), porque bajaría lo que ya está y sin token ni siquiera podría.
-        environment.set_local_checkout(true);
-        environment.set_actions_runtime(access.as_ref().map(|access| ActionsRuntime {
-            results_url: access.results_url().to_owned(),
-            token: access.token().to_owned(),
-        }));
-
-        let copy = match &checkout {
-            Some(checkout) if !args.bind => {
-                let dest = work_dir(checkout, index);
-                copy_checkout(checkout, &dest)?;
-                Some(dest)
-            }
-            _ => None,
-        };
-        let job_dir = copy.clone().unwrap_or_else(|| workspace.clone());
-        let mut spec = ContainerSpec::new(image, planned.name.clone(), job_dir.clone());
-        let owner = std::fs::metadata(&job_dir)
-            .map_err(|error| format!("{}: {error}", job_dir.display()))?;
-        spec.workspace_owner = Some((owner.uid(), owner.gid()));
-
-        let started = Instant::now();
-        let mut printer = Printer { debug: args.debug };
-        let mut live = history.as_ref().and_then(|history| history.start(index));
-        let result = run_job(
-            &engine,
-            &spec,
-            &actions,
-            &mut environment,
-            token.clone(),
-            |event| {
-                if let Some(live) = live.as_mut() {
-                    live.record(&event);
-                }
-                printer.event(event);
-            },
-        )
-        .await;
-        if let Some(copy) = copy
-            && let Err(error) = std::fs::remove_dir_all(&copy)
-        {
-            eprintln!(
-                "warning: could not remove the job copy {}: {error}",
-                copy.display()
-            );
-        }
-        drop(access);
-        let result = result.map_err(|error| error.to_string());
-        if let Some(history) = &history {
-            history.finish(index, live, result.as_ref().map_err(String::as_str));
-        }
-        let result = result?;
-        print_summary(&result, started.elapsed().as_secs_f64());
-        if !passed(&result) {
-            failed += 1;
-        }
-    }
-
+    let units = scheduler.units();
+    let failed = units
+        .iter()
+        .filter(|unit| {
+            !unit
+                .conclusion()
+                .is_some_and(|(conclusion, continue_on_error)| {
+                    continue_on_error
+                        || matches!(conclusion, JobConclusion::Success | JobConclusion::Skipped)
+                })
+        })
+        .count();
+    println!(
+        "\n{} {}",
+        scheduler.conclusion().as_str(),
+        summary_line(units)
+    );
     if let Some(history) = history {
         history.complete();
     }
@@ -276,11 +206,278 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             eprintln!("warning: {error}");
         }
     }
-    if failed == 0 {
+    for error in &runner_errors {
+        eprintln!("error: {error}");
+    }
+    if failed == 0 && runner_errors.is_empty() {
         Ok(())
     } else {
-        Err(format!("{failed} of {total} job(s) did not succeed"))
+        Err(format!(
+            "{failed} of {} job(s) did not succeed",
+            units.len()
+        ))
     }
+}
+
+/// Bucle de la ejecución: hace lo que pide el planificador y le devuelve cada job que acaba,
+/// hasta que no queda nada. Devuelve los errores del runner (Docker, historial…) para el final.
+async fn drive(
+    scheduler: &mut Scheduler<'_>,
+    shared: &Shared<'_>,
+    interrupts: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> Vec<String> {
+    let mut running = FuturesUnordered::new();
+    let mut handles: HashMap<UnitId, CancelHandle> = HashMap::new();
+    let mut records: HashMap<UnitId, JobId> = HashMap::new();
+    let mut runner_errors = Vec::new();
+    loop {
+        for decision in scheduler.decide() {
+            match decision {
+                Decision::Queued(id) => {
+                    if let (Some(history), Some(unit)) = (shared.history, scheduler.unit(id))
+                        && let Some(record) = history.add_job(&NewJob {
+                            job_key: unit.job_id.clone(),
+                            name: unit.name.clone(),
+                            runs_on: unit.runs_on.join(", "),
+                        })
+                    {
+                        records.insert(id, record);
+                    }
+                }
+                Decision::Start(id) => {
+                    let Some(unit) = scheduler.unit(id).cloned() else {
+                        continue;
+                    };
+                    let (handle, token) = CancelHandle::new();
+                    handles.insert(id, handle);
+                    let record = records.get(&id).copied();
+                    running.push(async move {
+                        let end = run_unit(shared, &unit, token, record).await;
+                        (unit.id, end)
+                    });
+                }
+                Decision::Cancel(id) => {
+                    if let Some(handle) = handles.get(&id) {
+                        handle.cancel();
+                    }
+                }
+                Decision::Concluded {
+                    unit,
+                    conclusion,
+                    reason,
+                } => {
+                    if let Some(name) = scheduler.unit(unit).map(|unit| unit.name.as_str()) {
+                        let mark = match conclusion {
+                            JobConclusion::Skipped => "–",
+                            _ => "✗",
+                        };
+                        println!("\n▶ {name}\n  {reason}\n  {mark} {}", conclusion.as_str());
+                    }
+                    if let (Some(history), Some(record)) = (shared.history, records.get(&unit)) {
+                        history.not_started(*record, conclusion, &reason);
+                    }
+                }
+            }
+        }
+        if running.is_empty() {
+            if !scheduler.is_finished() {
+                // No debería pasar: sin nada corriendo, el planificador siempre puede avanzar.
+                runner_errors.push("the scheduler has jobs left but none can start".to_owned());
+            }
+            return runner_errors;
+        }
+        tokio::select! {
+            Some((id, end)) = running.next() => {
+                handles.remove(&id);
+                match end {
+                    UnitEnd::Ran(result) => scheduler.finished(
+                        id,
+                        result.conclusion,
+                        result.continue_on_error,
+                        result.outputs,
+                    ),
+                    UnitEnd::NotRun => {
+                        scheduler.finished(id, JobConclusion::Failure, false, IndexMap::new());
+                    }
+                    UnitEnd::RunnerError(error) => {
+                        runner_errors.push(error);
+                        scheduler.finished(id, JobConclusion::Failure, false, IndexMap::new());
+                    }
+                }
+            }
+            Some(()) = interrupts.recv(), if !scheduler.is_cancelled() => scheduler.cancel(),
+        }
+    }
+}
+
+/// Corre un job concreto: imagen, copia del checkout, entorno con su `needs`, servicio de
+/// resultados e historial.
+async fn run_unit(
+    shared: &Shared<'_>,
+    unit: &Unit,
+    token: CancelToken,
+    record: Option<JobId>,
+) -> UnitEnd {
+    let printer = Printer {
+        debug: shared.args.debug,
+        prefix: if shared.prefixed {
+            format!("{} | ", unit.name)
+        } else {
+            String::new()
+        },
+    };
+    println!("\n▶ {}", unit.name);
+    let not_run = |conclusion: JobConclusion, reason: &str| {
+        printer.line(&format!("  {reason}"));
+        if let (Some(history), Some(record)) = (shared.history, record) {
+            history.not_started(record, conclusion, reason);
+        }
+    };
+    let image = match shared.image_map.resolve(&unit.runs_on) {
+        Ok(image) => image.to_owned(),
+        Err(reason) => {
+            not_run(JobConclusion::Failure, &format!("unsupported: {reason}"));
+            return UnitEnd::NotRun;
+        }
+    };
+    printer.line(&format!("  image {image}"));
+    match shared.engine.ensure_image(&image).await {
+        Ok(ImageStatus::Pulled) => printer.line(&format!("  pulled {image}")),
+        Ok(ImageStatus::Present) => {}
+        Err(error) => {
+            let error = format!("{}: {error}", unit.name);
+            not_run(JobConclusion::Failure, &error);
+            return UnitEnd::RunnerError(error);
+        }
+    }
+
+    let mut environment = match JobEnvironment::with_needs(
+        shared.workflow,
+        &unit.job_id,
+        unit.matrix.as_ref(),
+        shared.run,
+        &IndexMap::new(),
+        &unit.needs,
+    ) {
+        Ok(environment) => environment,
+        Err(error) => {
+            not_run(JobConclusion::Failure, &error.to_string());
+            return UnitEnd::NotRun;
+        }
+    };
+    // Se revoca al soltarlo, al acabar el job.
+    let access = match shared.results {
+        Some(server) => match server.grant(job_grant(shared.run)) {
+            Ok(access) => Some(access),
+            Err(error) => {
+                printer.line(&format!(
+                    "  [lcr] no cache or artifacts for this job: {error}"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    // El workspace es el checkout local: un `actions/checkout` del mismo repo no se corre
+    // (ADR 0008), porque bajaría lo que ya está y sin token ni siquiera podría.
+    environment.set_local_checkout(true);
+    environment.set_actions_runtime(access.as_ref().map(|access| ActionsRuntime {
+        results_url: access.results_url().to_owned(),
+        token: access.token().to_owned(),
+    }));
+
+    let copy = match shared.checkout {
+        Some(checkout) if !shared.args.bind => {
+            let dest = work_dir(checkout, unit.id);
+            if let Err(error) = copy_checkout(checkout, &dest) {
+                not_run(JobConclusion::Failure, &error);
+                return UnitEnd::RunnerError(error);
+            }
+            Some(dest)
+        }
+        _ => None,
+    };
+    let job_dir = copy.clone().unwrap_or_else(|| shared.workspace.to_owned());
+    let mut spec = ContainerSpec::new(image, unit.name.clone(), job_dir.clone());
+    match std::fs::metadata(&job_dir) {
+        Ok(owner) => spec.workspace_owner = Some((owner.uid(), owner.gid())),
+        Err(error) => {
+            let error = format!("{}: {error}", job_dir.display());
+            not_run(JobConclusion::Failure, &error);
+            return UnitEnd::RunnerError(error);
+        }
+    }
+
+    let started = Instant::now();
+    let mut live = shared
+        .history
+        .zip(record)
+        .and_then(|(history, record)| history.start(record));
+    let result = run_job(
+        shared.engine,
+        &spec,
+        shared.actions,
+        &mut environment,
+        token,
+        |event| {
+            if let Some(live) = live.as_mut() {
+                live.record(&event);
+            }
+            printer.event(event);
+        },
+    )
+    .await;
+    if let Some(copy) = copy
+        && let Err(error) = std::fs::remove_dir_all(&copy)
+    {
+        eprintln!(
+            "warning: could not remove the job copy {}: {error}",
+            copy.display()
+        );
+    }
+    drop(access);
+    let result = result.map_err(|error| format!("{}: {error}", unit.name));
+    if let (Some(history), Some(record)) = (shared.history, record) {
+        history.finish(record, live, result.as_ref().map_err(String::as_str));
+    }
+    match result {
+        Ok(result) => {
+            printer.summary(&result, started.elapsed().as_secs_f64());
+            UnitEnd::Ran(result)
+        }
+        Err(error) => UnitEnd::RunnerError(error),
+    }
+}
+
+/// Si la ejecución puede tener más de un job (varios jobs o una matriz).
+fn workflow_runs_several(workflow: &Workflow, only: Option<&str>) -> bool {
+    let selected: Vec<&lcr_workflow::Job> = match only {
+        None => workflow.jobs.values().collect(),
+        Some(job) => {
+            let mut ids = lcr_workflow::graph::transitive_needs(workflow, job);
+            ids.insert(job.to_owned());
+            ids.iter().filter_map(|id| workflow.jobs.get(id)).collect()
+        }
+    };
+    selected.len() > 1 || selected.iter().any(|job| job.strategy.is_some())
+}
+
+/// `success 3 · failure 1 · skipped 2` de la ejecución.
+fn summary_line(units: &[Unit]) -> String {
+    let mut counts: IndexMap<&'static str, usize> = IndexMap::new();
+    for unit in units {
+        let label = match unit.conclusion() {
+            Some((JobConclusion::Failure | JobConclusion::TimedOut, true)) => "allowed failure",
+            Some((conclusion, _)) => conclusion.as_str(),
+            None => "unfinished",
+        };
+        *counts.entry(label).or_default() += 1;
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .map(|(label, count)| format!("{label} {count}"))
+        .collect();
+    format!("({})", parts.join(" · "))
 }
 
 /// Los artefactos se quedan en disco como en GitHub (hasta que caducan): se dice dónde.
@@ -349,10 +546,6 @@ fn job_grant(run: &RunInfo) -> JobGrant {
         fallback_refs,
         run_id: run.run_id,
     }
-}
-
-fn passed(result: &JobResult) -> bool {
-    result.continue_on_error || passed_strict(result)
 }
 
 /// `--input NAME=VALUE` de `workflow_dispatch`.
@@ -461,12 +654,9 @@ fn run_info(
     }
 }
 
-/// Expande la matriz del job con los contextos que se conocen antes de empezar.
-fn planned_jobs(
-    job: &lcr_workflow::Job,
-    run: &RunInfo,
-    inputs: &IndexMap<String, String>,
-) -> Result<Vec<PlannedJob>, String> {
+/// Los contextos que se conocen antes de empezar (`github`, `inputs`, `vars`): con ellos el
+/// planificador evalúa el `if:` de cada job y expande su matriz.
+fn base_contexts(run: &RunInfo, inputs: &IndexMap<String, String>) -> Contexts {
     let mut contexts = Contexts::new();
     contexts.insert(
         "github",
@@ -484,24 +674,12 @@ fn planned_jobs(
     );
     contexts.insert("inputs", ExprValue::from(json!(inputs)));
     contexts.insert("vars", ExprValue::Object(IndexMap::new()));
-    let entries = plan_job(job, &contexts).map_err(|error| error.to_string())?;
-    entries
-        .into_iter()
-        .map(|entry| match entry {
-            PlanEntry::Job(planned) => Ok(planned),
-            PlanEntry::Deferred { job_id, reason } => Err(format!(
-                "job `{job_id}` cannot be expanded before running: {reason}"
-            )),
-            PlanEntry::Reusable { job_id, uses } => Err(format!(
-                "job `{job_id}` calls the reusable workflow `{uses}`, which lcr does not run yet"
-            )),
-        })
-        .collect()
+    contexts
 }
 
 /// Directorio de la copia del checkout de un job, en la caché del usuario: así suele estar en el
 /// mismo disco que el repo y `git clone --local` usa enlaces duros en vez de copiar `.git`.
-fn work_dir(checkout: &Checkout, index: usize) -> PathBuf {
+fn work_dir(checkout: &Checkout, unit: UnitId) -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
@@ -514,20 +692,25 @@ fn work_dir(checkout: &Checkout, index: usize) -> PathBuf {
     cache
         .join("lcr")
         .join("work")
-        .join(format!("{name}-{}-{index}", std::process::id()))
+        .join(format!("{name}-{}-{}", std::process::id(), unit.0))
 }
 
-/// Pinta el log de un job en la terminal.
+/// Pinta el log de un job en la terminal; con varios jobs a la vez, cada línea con su nombre.
 struct Printer {
     debug: bool,
+    prefix: String,
 }
 
 impl Printer {
-    fn event(&mut self, event: JobEvent<'_>) {
+    fn line(&self, text: &str) {
+        println!("{}{text}", self.prefix);
+    }
+
+    fn event(&self, event: JobEvent<'_>) {
         match event {
-            JobEvent::StepStarted { name, .. } => println!("  ── {name}"),
+            JobEvent::StepStarted { name, .. } => self.line(&format!("  ── {name}")),
             JobEvent::StepLog { entry, .. } => self.entry(entry, "     "),
-            JobEvent::StepFinished(step) => print_step_end(step),
+            JobEvent::StepFinished(step) => self.line(&step_end(step)),
             JobEvent::JobLog(entry) => self.entry(entry, "  "),
         }
     }
@@ -535,18 +718,47 @@ impl Printer {
     fn entry(&self, entry: &LogEntry, indent: &str) {
         match entry {
             LogEntry::Output(line) => match line.stream {
-                OutputStream::Stdout => println!("{indent}{}", line.text),
-                OutputStream::Stderr => eprintln!("{indent}{}", line.text),
+                OutputStream::Stdout => self.line(&format!("{indent}{}", line.text)),
+                OutputStream::Stderr => eprintln!("{}{indent}{}", self.prefix, line.text),
             },
-            LogEntry::GroupStart(title) => println!("{indent}▸ {title}"),
+            LogEntry::GroupStart(title) => self.line(&format!("{indent}▸ {title}")),
             LogEntry::GroupEnd => {}
-            LogEntry::Annotation(annotation) => println!("{indent}{}", annotation_text(annotation)),
+            LogEntry::Annotation(annotation) => {
+                self.line(&format!("{indent}{}", annotation_text(annotation)));
+            }
             LogEntry::Debug(text) => {
                 if self.debug {
-                    println!("{indent}debug: {text}");
+                    self.line(&format!("{indent}debug: {text}"));
                 }
             }
-            LogEntry::Runner(text) => println!("{indent}[lcr] {text}"),
+            LogEntry::Runner(text) => self.line(&format!("{indent}[lcr] {text}")),
+        }
+    }
+
+    fn summary(&self, result: &JobResult, seconds: f64) {
+        let mark = match result.conclusion {
+            JobConclusion::Success => "✓",
+            JobConclusion::Skipped => "–",
+            JobConclusion::Failure | JobConclusion::Cancelled | JobConclusion::TimedOut => "✗",
+        };
+        let tolerated = if result.continue_on_error && !passed_strict(result) {
+            " (allowed by continue-on-error)"
+        } else {
+            ""
+        };
+        self.line(&format!(
+            "  {mark} {}{tolerated} in {seconds:.1}s",
+            result.conclusion.as_str()
+        ));
+        for (step, reason) in result.unsupported() {
+            self.line(&format!(
+                "  unsupported: step {} `{}`: {reason}",
+                step.index + 1,
+                step.name
+            ));
+        }
+        for (key, value) in &result.outputs {
+            self.line(&format!("  output {key}={value}"));
         }
     }
 }
@@ -574,42 +786,15 @@ fn annotation_text(annotation: &Annotation) -> String {
     text
 }
 
-fn print_step_end(step: &StepResult) {
+fn step_end(step: &StepResult) -> String {
     match (step.outcome, step.conclusion) {
-        (StepConclusion::Skipped, _) => println!("  ── {}  (skipped)", step.name),
-        (StepConclusion::Success, _) => println!("     ✓ success"),
+        (StepConclusion::Skipped, _) => format!("  ── {}  (skipped)", step.name),
+        (StepConclusion::Success, _) => "     ✓ success".to_owned(),
         (StepConclusion::Failure, StepConclusion::Success) => {
-            println!("     ✗ failure (allowed by continue-on-error)");
+            "     ✗ failure (allowed by continue-on-error)".to_owned()
         }
-        (StepConclusion::Failure, _) => println!("     ✗ failure"),
-        (StepConclusion::Cancelled, _) => println!("     ⊘ cancelled"),
-    }
-}
-
-fn print_summary(result: &JobResult, seconds: f64) {
-    let mark = match result.conclusion {
-        JobConclusion::Success => "✓",
-        JobConclusion::Skipped => "–",
-        JobConclusion::Failure | JobConclusion::Cancelled | JobConclusion::TimedOut => "✗",
-    };
-    let tolerated = if result.continue_on_error && !passed_strict(result) {
-        " (allowed by continue-on-error)"
-    } else {
-        ""
-    };
-    println!(
-        "  {mark} {}{tolerated} in {seconds:.1}s",
-        result.conclusion.as_str()
-    );
-    for (step, reason) in result.unsupported() {
-        println!(
-            "  unsupported: step {} `{}`: {reason}",
-            step.index + 1,
-            step.name
-        );
-    }
-    for (key, value) in &result.outputs {
-        println!("  output {key}={value}");
+        (StepConclusion::Failure, _) => "     ✗ failure".to_owned(),
+        (StepConclusion::Cancelled, _) => "     ⊘ cancelled".to_owned(),
     }
 }
 

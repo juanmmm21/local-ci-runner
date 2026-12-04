@@ -20,6 +20,7 @@ lcr-queue.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }
 
 [lints]

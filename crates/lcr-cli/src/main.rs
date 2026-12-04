@@ -43,17 +43,18 @@ enum Command {
         #[arg(long = "image", value_name = "LABEL=IMAGE")]
         images: Vec<String>,
     },
-    /// Run a job of a workflow in Docker on the local checkout, streaming its log.
+    /// Run a workflow in Docker on the local checkout, streaming its log.
     ///
-    /// Each job gets a fresh copy of the checkout (the current commit plus uncommitted
-    /// changes, without ignored files), so the real one is never touched. A matrix job runs
-    /// every combination, one after another.
+    /// Jobs run in the order their `needs` allow, several at a time, with `if:`, `fail-fast`
+    /// and `max-parallel` as on GitHub. Each job gets a fresh copy of the checkout (the
+    /// current commit plus uncommitted changes, without ignored files), so the real one is
+    /// never touched.
     Run {
         /// Workflow file.
         file: PathBuf,
-        /// Id of the job to run (the key under `jobs:`).
+        /// Run only this job (the key under `jobs:`) and the jobs it needs.
         #[arg(long)]
-        job: String,
+        job: Option<String>,
         /// Event that triggers the run.
         #[arg(long, default_value = "push")]
         event: String,
@@ -72,6 +73,9 @@ enum Command {
         /// Show `::debug::` messages.
         #[arg(long)]
         debug: bool,
+        /// Most jobs running at once (default: half the CPU cores, between 1 and 4).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+        max_jobs: Option<u16>,
         /// `workflow_dispatch` input (repeatable).
         #[arg(long = "input", value_name = "NAME=VALUE")]
         inputs: Vec<String>,
@@ -103,6 +107,7 @@ fn main() -> ExitCode {
             workspace,
             bind,
             debug,
+            max_jobs,
             inputs,
             no_history,
             state_db,
@@ -119,6 +124,7 @@ fn main() -> ExitCode {
                     bind,
                     debug,
                     inputs,
+                    max_jobs: max_jobs.map(usize::from),
                     history: match (no_history, state_db) {
                         (true, _) => None,
                         (false, Some(path)) => Some(run::HistoryTarget::Path(path)),
