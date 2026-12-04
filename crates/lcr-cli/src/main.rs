@@ -1,4 +1,5 @@
 mod checkout;
+mod history;
 mod run;
 
 use std::path::{Path, PathBuf};
@@ -74,6 +75,12 @@ enum Command {
         /// `workflow_dispatch` input (repeatable).
         #[arg(long = "input", value_name = "NAME=VALUE")]
         inputs: Vec<String>,
+        /// Do not save this run in the history (runs, jobs, steps and logs).
+        #[arg(long, conflicts_with = "state_db")]
+        no_history: bool,
+        /// History database to use instead of `$XDG_STATE_HOME/lcr/lcr.db`.
+        #[arg(long, value_name = "PATH")]
+        state_db: Option<PathBuf>,
     },
 }
 
@@ -97,6 +104,8 @@ fn main() -> ExitCode {
             bind,
             debug,
             inputs,
+            no_history,
+            state_db,
         } => load(&file).and_then(|workflow| {
             run::run(
                 &workflow,
@@ -110,6 +119,11 @@ fn main() -> ExitCode {
                     bind,
                     debug,
                     inputs,
+                    history: match (no_history, state_db) {
+                        (true, _) => None,
+                        (false, Some(path)) => Some(run::HistoryTarget::Path(path)),
+                        (false, None) => Some(run::HistoryTarget::Default),
+                    },
                 },
             )
         }),

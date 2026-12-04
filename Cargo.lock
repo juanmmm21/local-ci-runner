@@ -1014,6 +1014,7 @@ dependencies = [
  "clap",
  "indexmap",
  "lcr-exec",
+ "lcr-queue",
  "lcr-results",
  "lcr-workflow",
  "serde_json",

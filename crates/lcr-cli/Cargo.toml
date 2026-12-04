@@ -16,6 +16,7 @@ path = "src/main.rs"
 lcr-workflow.workspace = true
 lcr-exec.workspace = true
 lcr-results.workspace = true
+lcr-queue.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
@@ -23,3 +24,7 @@ tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+lcr-queue.workspace = true
+lcr-exec.workspace = true

@@ -11,6 +11,7 @@ use lcr_exec::{
     ImageMap, ImageStatus, JobConclusion, JobEnvironment, JobEvent, JobResult, LogEntry,
     MatrixPosition, OutputStream, RunInfo, StepConclusion, StepResult, run_job,
 };
+use lcr_queue::{NewJob, NewRun};
 use lcr_results::{JobGrant, ResultsServer};
 use lcr_workflow::Workflow;
 use lcr_workflow::expr::{Contexts, ExprValue};
@@ -18,6 +19,7 @@ use lcr_workflow::plan::{PlanEntry, PlannedJob, plan_job};
 use serde_json::{Value as JsonValue, json};
 
 use crate::checkout::{Checkout, copy_checkout, inspect};
+use crate::history::History;
 
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
@@ -33,6 +35,15 @@ pub struct RunArgs {
     pub bind: bool,
     pub debug: bool,
     pub inputs: Vec<String>,
+    /// `None` para no guardar historial.
+    pub history: Option<HistoryTarget>,
+}
+
+/// Dónde va el historial: la base de datos por defecto o una dada con `--state-db`.
+#[derive(Debug, Clone)]
+pub enum HistoryTarget {
+    Default,
+    Path(PathBuf),
 }
 
 pub fn run(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
@@ -101,6 +112,21 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     if orphans > 0 {
         println!("removed {orphans} container(s) left behind by an earlier lcr run");
     }
+    let history = args.history.as_ref().and_then(|target| {
+        let path = match target {
+            HistoryTarget::Default => None,
+            HistoryTarget::Path(path) => Some(path.as_path()),
+        };
+        let jobs: Vec<NewJob> = planned
+            .iter()
+            .map(|planned| NewJob {
+                job_key: args.job.clone(),
+                name: planned.name.clone(),
+                runs_on: planned.runs_on.join(", "),
+            })
+            .collect();
+        History::open(path, &new_run(&run, &args.file, &workspace), &jobs)
+    });
     let results = start_results(&engine).await;
 
     let (handle, token) = CancelHandle::new();
@@ -122,6 +148,13 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     for (index, planned) in planned.into_iter().enumerate() {
         if token.is_cancelled() {
             println!("\n▶ {}  not started: the run was cancelled", planned.name);
+            if let Some(history) = &history {
+                history.not_started(
+                    index,
+                    JobConclusion::Cancelled,
+                    "not started: the run was cancelled",
+                );
+            }
             failed += 1;
             continue;
         }
@@ -130,6 +163,13 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             Ok(image) => image.to_owned(),
             Err(reason) => {
                 println!("  unsupported: {reason}");
+                if let Some(history) = &history {
+                    history.not_started(
+                        index,
+                        JobConclusion::Failure,
+                        &format!("unsupported: {reason}"),
+                    );
+                }
                 failed += 1;
                 continue;
             }
@@ -192,6 +232,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
 
         let started = Instant::now();
         let mut printer = Printer { debug: args.debug };
+        let mut live = history.as_ref().and_then(|history| history.start(index));
         let result = run_job(
             &engine,
             &spec,
@@ -199,6 +240,9 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             &mut environment,
             token.clone(),
             |event| {
+                if let Some(live) = live.as_mut() {
+                    live.record(&event);
+                }
                 printer.event(event);
             },
         )
@@ -212,13 +256,20 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             );
         }
         drop(access);
-        let result = result.map_err(|error| error.to_string())?;
+        let result = result.map_err(|error| error.to_string());
+        if let Some(history) = &history {
+            history.finish(index, live, result.as_ref().map_err(String::as_str));
+        }
+        let result = result?;
         print_summary(&result, started.elapsed().as_secs_f64());
         if !passed(&result) {
             failed += 1;
         }
     }
 
+    if let Some(history) = history {
+        history.complete();
+    }
     if let Some(server) = results {
         print_artifacts(&server, run.run_id);
         if let Err(error) = server.shutdown().await {
@@ -315,6 +366,25 @@ fn parse_inputs(specs: &[String]) -> Result<IndexMap<String, String>, String> {
                 .ok_or_else(|| format!("--input `{spec}`: expected NAME=VALUE"))
         })
         .collect()
+}
+
+/// La ejecución tal como se guarda en el historial. Muere con este proceso: si `lcr run` se
+/// corta, el siguiente da por perdido lo que quedara pendiente.
+fn new_run(run: &RunInfo, file: &Path, workspace: &Path) -> NewRun {
+    let workflow_path = file
+        .canonicalize()
+        .ok()
+        .and_then(|file| file.strip_prefix(workspace).ok().map(Path::to_owned))
+        .unwrap_or_else(|| file.to_owned());
+    NewRun {
+        repository: run.repository.clone(),
+        workflow_path: workflow_path.display().to_string(),
+        workflow_name: run.workflow.clone(),
+        event: run.event_name.clone(),
+        git_ref: run.git_ref.clone(),
+        sha: run.sha.clone(),
+        tied_to_process: true,
+    }
 }
 
 fn run_info(
