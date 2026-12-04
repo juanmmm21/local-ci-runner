@@ -3,10 +3,14 @@
 
 use thiserror::Error;
 
-use crate::expr::{Contexts, EvalEnv, ExprError, ExprValue, evaluate_value, render};
+use crate::expr::{
+    Contexts, EvalEnv, ExprError, ExprValue, JobStatus, evaluate_condition, evaluate_value, render,
+};
 use crate::graph::{GraphError, job_stages};
 use crate::matrix::{Combination, MatrixError, combination_label, expand_matrix};
-use crate::model::{Job, JobBody, Matrix, MatrixDimension, RunsOn, Workflow};
+use crate::model::{
+    BoolOrExpr, Job, JobBody, Matrix, MatrixDimension, NumberOrExpr, RunsOn, Workflow,
+};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum PlanError {
@@ -19,6 +23,12 @@ pub enum PlanError {
         job: String,
         field: &'static str,
         source: ExprError,
+    },
+    #[error("jobs.{job}.{field}: {message}")]
+    Invalid {
+        job: String,
+        field: &'static str,
+        message: String,
     },
 }
 
@@ -174,4 +184,81 @@ fn runs_on_labels(job: &Job, env: &EvalEnv<'_>) -> Result<Vec<String>, PlanError
             other => Ok(vec![other.to_display_string()]),
         },
     }
+}
+
+/// Evalúa el `if:` de un job. A ese nivel solo existen `github`, `needs`, `vars` e `inputs`
+/// (nada de `matrix`): se evalúa una vez por job, antes de expandir la matriz, con `status`
+/// sacado de los jobs anteriores (ver [`crate::needs::Needs::status_from`]).
+pub fn job_condition(job: &Job, contexts: &Contexts, status: JobStatus) -> Result<bool, PlanError> {
+    let env = EvalEnv {
+        status,
+        ..EvalEnv::new(contexts)
+    };
+    evaluate_condition(job.if_condition.as_deref(), &env).map_err(|source| PlanError::Expr {
+        job: job.id.clone(),
+        field: "if",
+        source,
+    })
+}
+
+/// `fail-fast` y `max-parallel` de un job ya evaluados.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StrategySettings {
+    /// Si una combinación falla, se cancelan las demás. Por defecto, sí.
+    pub fail_fast: bool,
+    /// Combinaciones a la vez como mucho; `None` es sin límite.
+    pub max_parallel: Option<usize>,
+}
+
+impl Default for StrategySettings {
+    fn default() -> Self {
+        Self {
+            fail_fast: true,
+            max_parallel: None,
+        }
+    }
+}
+
+pub fn strategy_settings(job: &Job, contexts: &Contexts) -> Result<StrategySettings, PlanError> {
+    let Some(strategy) = &job.strategy else {
+        return Ok(StrategySettings::default());
+    };
+    let env = EvalEnv::new(contexts);
+    let expr_error = |field| {
+        move |source| PlanError::Expr {
+            job: job.id.clone(),
+            field,
+            source,
+        }
+    };
+    let fail_fast = match &strategy.fail_fast {
+        BoolOrExpr::Literal(flag) => *flag,
+        BoolOrExpr::Expr(text) => evaluate_value(text, &env)
+            .map_err(expr_error("strategy.fail-fast"))?
+            .is_truthy(),
+    };
+    let max_parallel = match &strategy.max_parallel {
+        None => None,
+        Some(value) => {
+            let number = match value {
+                NumberOrExpr::Literal(number) => *number,
+                NumberOrExpr::Expr(text) => evaluate_value(text, &env)
+                    .map_err(expr_error("strategy.max-parallel"))?
+                    .to_number(),
+            };
+            if !number.is_finite() || number < 1.0 {
+                return Err(PlanError::Invalid {
+                    job: job.id.clone(),
+                    field: "strategy.max-parallel",
+                    message: format!("must be a number of jobs, 1 or more; got {number}"),
+                });
+            }
+            // Ya es finito y al menos 1: el truncado es lo que se quiere.
+            Some(number.trunc() as usize)
+        }
+    };
+    Ok(StrategySettings {
+        fail_fast,
+        max_parallel,
+    })
 }

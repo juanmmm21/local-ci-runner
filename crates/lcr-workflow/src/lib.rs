@@ -9,6 +9,7 @@ pub mod expr;
 pub mod graph;
 pub mod matrix;
 pub mod model;
+pub mod needs;
 mod parse;
 pub mod plan;
 

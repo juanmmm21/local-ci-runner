@@ -58,6 +58,9 @@ pub enum JobStatus {
     Success,
     Failure,
     Cancelled,
+    /// Solo en el `if:` de un job: algún job del que depende se saltó o se canceló sin que se
+    /// cancelara la ejecución. Ni `success()` ni `failure()` dan verdadero, como en GitHub.
+    Skipped,
 }
 
 /// Calcula `hashFiles(...)`: depende del sistema de ficheros del workspace, así que lo pone quien
