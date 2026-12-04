@@ -19,3 +19,6 @@ pub use model::{
 pub use recorder::JobRecorder;
 pub use schema::SCHEMA_VERSION;
 pub use store::{DB_FILE_NAME, Store, default_path};
+
+#[cfg(test)]
+mod tests;
