@@ -231,13 +231,13 @@ impl Drop for CacheStore {
 /// Borra una subida que ya no sirve. Si no se puede, la limpia el siguiente `open` cuando este
 /// proceso ya no exista.
 pub(crate) fn discard(dir: &Path) {
-    if let Err(error) = fs::remove_dir_all(dir) {
-        if error.kind() != io::ErrorKind::NotFound {
-            eprintln!(
-                "warning: could not remove the upload {}: {error}",
-                dir.display()
-            );
-        }
+    if let Err(error) = fs::remove_dir_all(dir)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!(
+            "warning: could not remove the upload {}: {error}",
+            dir.display()
+        );
     }
 }
 

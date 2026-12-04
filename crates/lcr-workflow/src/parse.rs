@@ -509,13 +509,13 @@ fn parse_step(value: &Value, path: &str) -> Result<Step, WorkflowError> {
     }
 
     let id = opt_string(map, "id", path)?;
-    if let Some(id) = &id {
-        if !is_valid_identifier(id) {
-            return Err(invalid(
-                &format!("{path}.id"),
-                "step ids must start with a letter or `_` and contain only letters, digits, `-` and `_`",
-            ));
-        }
+    if let Some(id) = &id
+        && !is_valid_identifier(id)
+    {
+        return Err(invalid(
+            &format!("{path}.id"),
+            "step ids must start with a letter or `_` and contain only letters, digits, `-` and `_`",
+        ));
     }
 
     Ok(Step {

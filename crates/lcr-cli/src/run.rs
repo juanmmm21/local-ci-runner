@@ -203,13 +203,13 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             },
         )
         .await;
-        if let Some(copy) = copy {
-            if let Err(error) = std::fs::remove_dir_all(&copy) {
-                eprintln!(
-                    "warning: could not remove the job copy {}: {error}",
-                    copy.display()
-                );
-            }
+        if let Some(copy) = copy
+            && let Err(error) = std::fs::remove_dir_all(&copy)
+        {
+            eprintln!(
+                "warning: could not remove the job copy {}: {error}",
+                copy.display()
+            );
         }
         drop(access);
         let result = result.map_err(|error| error.to_string())?;

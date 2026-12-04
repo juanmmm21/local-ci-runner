@@ -1049,13 +1049,13 @@ impl Caller {
                 request.name, request.size
             )));
         }
-        if let Some(hash) = request.hash.as_deref().filter(|hash| !hash.is_empty()) {
-            if !hash.eq_ignore_ascii_case(&digest) {
-                return Err(rejected(format!(
-                    "artifact `{}` arrived with digest {digest}, not {hash}: the upload was corrupted",
-                    request.name
-                )));
-            }
+        if let Some(hash) = request.hash.as_deref().filter(|hash| !hash.is_empty())
+            && !hash.eq_ignore_ascii_case(&digest)
+        {
+            return Err(rejected(format!(
+                "artifact `{}` arrived with digest {digest}, not {hash}: the upload was corrupted",
+                request.name
+            )));
         }
         let new = NewArtifact {
             name: request.name.clone(),
@@ -1308,12 +1308,12 @@ async fn download_blob(
         Body::from_stream(ReaderStream::new(file)),
     )
         .into_response();
-    if let Some(name) = download.file_name {
-        if let Ok(value) = HeaderValue::from_str(&content_disposition(&name)) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_DISPOSITION, value);
-        }
+    if let Some(name) = download.file_name
+        && let Ok(value) = HeaderValue::from_str(&content_disposition(&name))
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
     }
     response
 }

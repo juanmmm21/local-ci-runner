@@ -314,7 +314,7 @@ fn call(name: &str, args: &[Expr], env: &EvalEnv<'_>) -> Result<ExprValue, ExprE
                 .map_err(|message| function_error("hashFiles", &message))
         }
         "case" => {
-            if args.len() < 3 || args.len() % 2 == 0 {
+            if args.len() < 3 || args.len().is_multiple_of(2) {
                 return Err(function_error(
                     "case",
                     "expects pairs of condition and value followed by a default value",

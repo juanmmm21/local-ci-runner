@@ -667,10 +667,10 @@ fn parse_ref_advertisement(body: &[u8]) -> Result<Vec<(String, String)>, String>
         // La primera ref lleva detrás `\0` y las capacidades del servidor.
         let line = line.split(|byte| *byte == 0).next().unwrap_or_default();
         let line = std::str::from_utf8(line).map_err(|_| "ref line is not UTF-8")?;
-        if let Some((sha, name)) = line.split_once(' ') {
-            if is_full_sha(sha) {
-                refs.push((sha.to_ascii_lowercase(), name.to_owned()));
-            }
+        if let Some((sha, name)) = line.split_once(' ')
+            && is_full_sha(sha)
+        {
+            refs.push((sha.to_ascii_lowercase(), name.to_owned()));
         }
     }
     Ok(refs)
