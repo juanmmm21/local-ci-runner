@@ -3,7 +3,10 @@
 
 use lcr_workflow::expr::{Contexts, ExprValue};
 use lcr_workflow::parse_workflow;
-use lcr_workflow::plan::{PlanEntry, PlanError, PlannedJob, plan_job, plan_workflow};
+use lcr_workflow::plan::{
+    PlanEntry, PlanError, PlannedJob, ResolvedConcurrency, plan_job, plan_workflow,
+    resolve_concurrency,
+};
 use serde_json::json;
 
 const WORKFLOW: &str = r#"
@@ -96,6 +99,102 @@ fn deferred_job_expands_once_needs_are_known() {
         panic!("planned job");
     };
     assert_eq!(job.runs_on, vec!["self-hosted", "push"]);
+}
+
+#[test]
+fn concurrency_group_is_evaluated_per_combination() {
+    let workflow = parse_workflow(
+        r#"
+on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        region: [eu, us]
+    concurrency:
+      group: deploy-${{ github.ref }}-${{ matrix.region }}
+      cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      - run: echo
+"#,
+    )
+    .expect("workflow");
+    let mut contexts = Contexts::new();
+    contexts.insert(
+        "github",
+        ExprValue::from(json!({"event_name": "push", "ref": "refs/heads/main"})),
+    );
+    let entries = plan_job(&workflow.jobs["deploy"], &contexts).expect("expand");
+    let groups: Vec<ResolvedConcurrency> = entries
+        .iter()
+        .map(|entry| match entry {
+            PlanEntry::Job(PlannedJob { concurrency, .. }) => concurrency.clone().expect("a group"),
+            other => panic!("planned job, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            ResolvedConcurrency {
+                group: "deploy-refs/heads/main-eu".to_owned(),
+                cancel_in_progress: true,
+            },
+            ResolvedConcurrency {
+                group: "deploy-refs/heads/main-us".to_owned(),
+                cancel_in_progress: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn an_empty_concurrency_group_is_an_error_with_its_path() {
+    let workflow = parse_workflow(
+        r#"
+on: push
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.head_ref }}
+    steps:
+      - run: echo
+"#,
+    )
+    .expect("workflow");
+    // `github.head_ref` no existe en un push: el grupo queda vacío.
+    let contexts = github_contexts();
+    match plan_job(&workflow.jobs["deploy"], &contexts) {
+        Err(PlanError::Invalid { job, field, .. }) => {
+            assert_eq!(job, "deploy");
+            assert_eq!(field, "concurrency.group");
+        }
+        other => panic!("expected an empty-group error, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_concurrency_reads_the_available_contexts() {
+    let workflow = parse_workflow(
+        "on: push\nconcurrency: ci-${{ github.ref }}\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n",
+    )
+    .expect("workflow");
+    let mut contexts = Contexts::new();
+    contexts.insert("github", ExprValue::from(json!({"ref": "refs/heads/dev"})));
+    let resolved = resolve_concurrency(
+        workflow.concurrency.as_ref().expect("workflow concurrency"),
+        &contexts,
+        "",
+    )
+    .expect("resolve");
+    assert_eq!(
+        resolved,
+        ResolvedConcurrency {
+            group: "ci-refs/heads/dev".to_owned(),
+            cancel_in_progress: false,
+        }
+    );
 }
 
 #[test]
