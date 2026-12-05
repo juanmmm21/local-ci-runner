@@ -9,7 +9,7 @@ use crate::expr::{
 use crate::graph::{GraphError, job_stages};
 use crate::matrix::{Combination, MatrixError, combination_label, expand_matrix};
 use crate::model::{
-    BoolOrExpr, Job, JobBody, Matrix, MatrixDimension, NumberOrExpr, RunsOn, Workflow,
+    BoolOrExpr, Concurrency, Job, JobBody, Matrix, MatrixDimension, NumberOrExpr, RunsOn, Workflow,
 };
 
 #[derive(Debug, Error, PartialEq)]
@@ -60,6 +60,52 @@ pub struct PlannedJob {
     pub name: String,
     pub matrix: Option<Combination>,
     pub runs_on: Vec<String>,
+    /// `concurrency` del job ya evaluada (grupo con su matriz dentro), si la tiene.
+    pub concurrency: Option<ResolvedConcurrency>,
+}
+
+/// El bloque `concurrency` de un job o workflow ya evaluado: el grupo como texto plano y si una
+/// entrada nueva cancela lo que ya corre en ese grupo (`cancel-in-progress`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConcurrency {
+    pub group: String,
+    pub cancel_in_progress: bool,
+}
+
+/// Evalúa el bloque `concurrency` con los contextos que haya: en un workflow son
+/// `github`/`inputs`/`vars`; en un job, además `needs` y `matrix`. `where_` ubica el error
+/// (`concurrency` del workflow o `jobs.<id>.concurrency`).
+pub fn resolve_concurrency(
+    concurrency: &Concurrency,
+    contexts: &Contexts,
+    where_: &str,
+) -> Result<ResolvedConcurrency, PlanError> {
+    let env = EvalEnv::new(contexts);
+    let expr_error = |field: &'static str| {
+        move |source| PlanError::Expr {
+            job: where_.to_owned(),
+            field,
+            source,
+        }
+    };
+    let group = render(&concurrency.group, &env).map_err(expr_error("concurrency.group"))?;
+    if group.trim().is_empty() {
+        return Err(PlanError::Invalid {
+            job: where_.to_owned(),
+            field: "concurrency.group",
+            message: "the concurrency group evaluates to an empty string".to_owned(),
+        });
+    }
+    let cancel_in_progress = match &concurrency.cancel_in_progress {
+        BoolOrExpr::Literal(flag) => *flag,
+        BoolOrExpr::Expr(text) => evaluate_value(text, &env)
+            .map_err(expr_error("concurrency.cancel-in-progress"))?
+            .is_truthy(),
+    };
+    Ok(ResolvedConcurrency {
+        group,
+        cancel_in_progress,
+    })
 }
 
 /// Planifica un workflow con los contextos conocidos antes de empezar (`github`, `inputs`,
@@ -124,12 +170,17 @@ pub fn plan_job(job: &Job, contexts: &Contexts) -> Result<Vec<PlanEntry>, PlanEr
                 ),
             );
         }
+        let concurrency = match &job.concurrency {
+            Some(concurrency) => Some(resolve_concurrency(concurrency, &job_contexts, &job.id)?),
+            None => None,
+        };
         let env = EvalEnv::new(&job_contexts);
         entries.push(PlanEntry::Job(PlannedJob {
             job_id: job.id.clone(),
             name: job_name(job, combination.as_ref(), &env)?,
             runs_on: runs_on_labels(job, &env)?,
             matrix: combination,
+            concurrency,
         }));
     }
     Ok(entries)
