@@ -13,7 +13,9 @@ use lcr_exec::{JobConclusion, MatrixPosition};
 use lcr_workflow::expr::{Contexts, EvalEnv, render};
 use lcr_workflow::graph::{GraphError, job_stages, transitive_needs};
 use lcr_workflow::needs::{NeedOutcome, NeedResult, Needs};
-use lcr_workflow::plan::{PlanEntry, StrategySettings, job_condition, plan_job, strategy_settings};
+use lcr_workflow::plan::{
+    PlanEntry, ResolvedConcurrency, StrategySettings, job_condition, plan_job, strategy_settings,
+};
 use lcr_workflow::{Job, Workflow};
 use thiserror::Error;
 
@@ -50,6 +52,9 @@ pub struct Unit {
     pub matrix: Option<MatrixPosition>,
     /// Contexto `needs` y estado de los anteriores, para `JobEnvironment::with_needs`.
     pub needs: Needs,
+    /// Grupo de `concurrency` del job (con su matriz dentro), si lo tiene: dentro de una
+    /// ejecución sirve para serializar los que lo comparten.
+    pub concurrency: Option<ResolvedConcurrency>,
     state: UnitState,
 }
 
@@ -387,6 +392,7 @@ impl<'w> Scheduler<'w> {
                     total,
                 }),
                 needs: needs.clone(),
+                concurrency: planned.concurrency,
                 state: UnitState::Queued,
             });
             self.pending.push_back(Decision::Queued(id));
@@ -419,6 +425,7 @@ impl<'w> Scheduler<'w> {
             runs_on: Vec::new(),
             matrix: None,
             needs,
+            concurrency: None,
             state: UnitState::Done {
                 conclusion,
                 continue_on_error: false,
@@ -503,10 +510,16 @@ impl<'w> Scheduler<'w> {
     }
 
     /// Arranca, en el orden en que entraron en cola, los que caben en el límite global y en el
-    /// `max-parallel` de su job.
+    /// `max-parallel` de su job, respetando los grupos de `concurrency`: a la vez corre como
+    /// mucho uno de cada grupo. Si uno en cola pide entrar en un grupo ocupado y es
+    /// `cancel-in-progress`, se cancela el que corre (el nuevo arranca cuando aquel termine).
     fn launch(&mut self) -> Vec<Decision> {
         let mut running = self.count_running(None);
-        let mut started = Vec::new();
+        let mut decisions = Vec::new();
+        // Grupos con un job ya arrancado en esta misma ronda: solo uno por grupo a la vez.
+        let mut claimed: Vec<String> = Vec::new();
+        // Grupos a cuyo job en curso ya se le ha pedido cancelar en esta ronda (evita duplicar).
+        let mut cancelling: Vec<String> = Vec::new();
         for index in 0..self.units.len() {
             if running >= self.limits.max_jobs {
                 break;
@@ -522,11 +535,37 @@ impl<'w> Scheduler<'w> {
             if max_parallel.is_some_and(|limit| self.count_running(Some(&job_id)) >= limit) {
                 continue;
             }
+            if let Some(group) = self.units[index].concurrency.clone() {
+                if let Some(holder) = self.group_holder(&group.group, UnitId(index)) {
+                    if group.cancel_in_progress && !cancelling.contains(&group.group) {
+                        cancelling.push(group.group.clone());
+                        decisions.push(Decision::Cancel(holder));
+                    }
+                    continue;
+                }
+                if claimed.contains(&group.group) {
+                    continue;
+                }
+                claimed.push(group.group.clone());
+            }
             self.units[index].state = UnitState::Running;
             running += 1;
-            started.push(Decision::Start(UnitId(index)));
+            decisions.push(Decision::Start(UnitId(index)));
         }
-        started
+        decisions
+    }
+
+    /// Un job en curso (distinto de `except`) que ocupa el grupo `group`, si lo hay.
+    fn group_holder(&self, group: &str, except: UnitId) -> Option<UnitId> {
+        self.units.iter().find_map(|unit| {
+            (unit.id != except
+                && unit.state == UnitState::Running
+                && unit
+                    .concurrency
+                    .as_ref()
+                    .is_some_and(|concurrency| concurrency.group == group))
+            .then_some(unit.id)
+        })
     }
 
     fn count_running(&self, job_id: Option<&str>) -> usize {
@@ -941,6 +980,100 @@ jobs:
         finish(&mut scheduler, report[0], JobConclusion::Success);
         assert!(scheduler.is_finished());
         assert_eq!(scheduler.conclusion(), JobConclusion::Cancelled);
+    }
+
+    const SERIAL: &str = r#"
+on: push
+jobs:
+  deploy-staging:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy
+    steps: [{ run: "true" }]
+  deploy-prod:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy
+    steps: [{ run: "true" }]
+"#;
+
+    #[test]
+    fn concurrency_serialises_jobs_that_share_a_group() {
+        let workflow = workflow(SERIAL);
+        let mut scheduler = scheduler(&workflow, 4);
+        let first = started(&scheduler.decide());
+        // Hay sitio de sobra, pero solo uno del grupo corre a la vez.
+        assert_eq!(names(&scheduler, &first), ["deploy-staging"]);
+        assert!(
+            scheduler.decide().is_empty(),
+            "the other waits behind the group"
+        );
+        finish(&mut scheduler, first[0], JobConclusion::Success);
+        let second = started(&scheduler.decide());
+        assert_eq!(names(&scheduler, &second), ["deploy-prod"]);
+        finish(&mut scheduler, second[0], JobConclusion::Success);
+        assert!(scheduler.is_finished());
+        assert_eq!(scheduler.conclusion(), JobConclusion::Success);
+    }
+
+    #[test]
+    fn cancel_in_progress_lets_a_newer_job_cancel_the_running_one() {
+        let workflow = workflow(&SERIAL.replace(
+            "group: deploy\n    steps",
+            "group: deploy\n      cancel-in-progress: true\n    steps",
+        ));
+        let mut scheduler = scheduler(&workflow, 4);
+        let decisions = scheduler.decide();
+        let first = started(&decisions);
+        assert_eq!(names(&scheduler, &first), ["deploy-staging"]);
+        // El segundo pide cancelar al que acaba de arrancar en su mismo grupo.
+        assert!(decisions.contains(&Decision::Cancel(first[0])));
+        finish(&mut scheduler, first[0], JobConclusion::Cancelled);
+        let second = started(&scheduler.decide());
+        assert_eq!(names(&scheduler, &second), ["deploy-prod"]);
+        finish(&mut scheduler, second[0], JobConclusion::Success);
+        assert!(scheduler.is_finished());
+        // Un job cancelado deja la ejecución en cancelada, como en GitHub.
+        assert_eq!(scheduler.conclusion(), JobConclusion::Cancelled);
+    }
+
+    #[test]
+    fn a_group_with_a_matrix_value_does_not_serialise_distinct_combinations() {
+        let independent = workflow(
+            r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        region: [eu, us]
+    concurrency:
+      group: deploy-${{ matrix.region }}
+    steps: [{ run: "true" }]
+"#,
+        );
+        let mut scheduler = scheduler(&independent, 4);
+        // Cada combinación cae en su propio grupo, así que corren a la vez.
+        assert_eq!(started_names(&mut scheduler), ["build (eu)", "build (us)"]);
+
+        let shared = workflow(
+            r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        region: [eu, us]
+    concurrency:
+      group: deploy
+    steps: [{ run: "true" }]
+"#,
+        );
+        let mut scheduler = self::scheduler(&shared, 4);
+        // Mismo grupo para toda la matriz: se serializa.
+        assert_eq!(started_names(&mut scheduler), ["build (eu)"]);
     }
 
     #[test]
