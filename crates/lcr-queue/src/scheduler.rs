@@ -87,8 +87,8 @@ pub enum Decision {
     Queued(UnitId),
     /// Arrancarlo.
     Start(UnitId),
-    /// Cancelarlo (está corriendo): `fail-fast` o la ejecución cancelada. Su resultado llega
-    /// después por [`Scheduler::finished`], como el de cualquier otro.
+    /// Cancelarlo (está corriendo): `fail-fast`, `cancel-in-progress` de su grupo o la ejecución
+    /// cancelada. Su resultado llega después por [`Scheduler::finished`], como el de cualquier otro.
     Cancel(UnitId),
     /// Se cierra sin llegar a correr; `reason` va a su log.
     Concluded {
@@ -509,17 +509,17 @@ impl<'w> Scheduler<'w> {
         }
     }
 
-    /// Arranca, en el orden en que entraron en cola, los que caben en el límite global y en el
-    /// `max-parallel` de su job, respetando los grupos de `concurrency`: a la vez corre como
-    /// mucho uno de cada grupo. Si uno en cola pide entrar en un grupo ocupado y es
-    /// `cancel-in-progress`, se cancela el que corre (el nuevo arranca cuando aquel termine).
+    /// Decide qué arrancar y qué cancelar por `concurrency`, en dos pasadas: primero arranca, en
+    /// el orden en que entraron en cola, los que caben en el límite global y en el `max-parallel`
+    /// de su job, con un job por grupo a la vez; después, ya con los recién arrancados a la vista,
+    /// cancela el que corre en un grupo si otro en cola pide entrar con `cancel-in-progress` (el
+    /// nuevo arranca cuando aquel termine). La cancelación no depende del límite global: es justo
+    /// cuando está lleno (p. ej. `--max-jobs 1`) cuando hace falta cancelar para dejar sitio.
     fn launch(&mut self) -> Vec<Decision> {
         let mut running = self.count_running(None);
         let mut decisions = Vec::new();
         // Grupos con un job ya arrancado en esta misma ronda: solo uno por grupo a la vez.
         let mut claimed: Vec<String> = Vec::new();
-        // Grupos a cuyo job en curso ya se le ha pedido cancelar en esta ronda (evita duplicar).
-        let mut cancelling: Vec<String> = Vec::new();
         for index in 0..self.units.len() {
             if running >= self.limits.max_jobs {
                 break;
@@ -536,11 +536,7 @@ impl<'w> Scheduler<'w> {
                 continue;
             }
             if let Some(group) = self.units[index].concurrency.clone() {
-                if let Some(holder) = self.group_holder(&group.group, UnitId(index)) {
-                    if group.cancel_in_progress && !cancelling.contains(&group.group) {
-                        cancelling.push(group.group.clone());
-                        decisions.push(Decision::Cancel(holder));
-                    }
+                if self.group_holder(&group.group, UnitId(index)).is_some() {
                     continue;
                 }
                 if claimed.contains(&group.group) {
@@ -551,6 +547,23 @@ impl<'w> Scheduler<'w> {
             self.units[index].state = UnitState::Running;
             running += 1;
             decisions.push(Decision::Start(UnitId(index)));
+        }
+        // Grupos a cuyo job en curso ya se le ha pedido cancelar en esta ronda (evita duplicar).
+        let mut cancelling: Vec<String> = Vec::new();
+        for index in 0..self.units.len() {
+            if self.units[index].state != UnitState::Queued {
+                continue;
+            }
+            let Some(group) = self.units[index].concurrency.clone() else {
+                continue;
+            };
+            if !group.cancel_in_progress || cancelling.contains(&group.group) {
+                continue;
+            }
+            if let Some(holder) = self.group_holder(&group.group, UnitId(index)) {
+                cancelling.push(group.group.clone());
+                decisions.push(Decision::Cancel(holder));
+            }
         }
         decisions
     }
@@ -1034,6 +1047,30 @@ jobs:
         finish(&mut scheduler, second[0], JobConclusion::Success);
         assert!(scheduler.is_finished());
         // Un job cancelado deja la ejecución en cancelada, como en GitHub.
+        assert_eq!(scheduler.conclusion(), JobConclusion::Cancelled);
+    }
+
+    #[test]
+    fn cancel_in_progress_works_even_with_the_global_limit_full() {
+        // Con `--max-jobs 1` el que corre ocupa el único hueco: `cancel-in-progress` tiene que
+        // cancelarlo igualmente para dejar sitio al nuevo, no esperar a que termine.
+        let workflow = workflow(&SERIAL.replace(
+            "group: deploy\n    steps",
+            "group: deploy\n      cancel-in-progress: true\n    steps",
+        ));
+        let mut scheduler = scheduler(&workflow, 1);
+        let decisions = scheduler.decide();
+        let first = started(&decisions);
+        assert_eq!(names(&scheduler, &first), ["deploy-staging"]);
+        assert!(
+            decisions.contains(&Decision::Cancel(first[0])),
+            "the newer job cancels the running one even at max-jobs 1: {decisions:?}"
+        );
+        finish(&mut scheduler, first[0], JobConclusion::Cancelled);
+        let second = started(&scheduler.decide());
+        assert_eq!(names(&scheduler, &second), ["deploy-prod"]);
+        finish(&mut scheduler, second[0], JobConclusion::Success);
+        assert!(scheduler.is_finished());
         assert_eq!(scheduler.conclusion(), JobConclusion::Cancelled);
     }
 
