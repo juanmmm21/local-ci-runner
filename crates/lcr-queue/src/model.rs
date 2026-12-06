@@ -3,6 +3,7 @@ use std::fmt;
 use lcr_exec::{JobConclusion, LogEntry, StepConclusion, StepPhase};
 
 use crate::error::QueueError;
+use crate::groups::GroupHolder;
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -201,6 +202,9 @@ pub struct Recovery {
     pub cancelled_jobs: Vec<JobId>,
     /// Ejecuciones que se quedaron sin nada pendiente y se cerraron.
     pub completed_runs: Vec<RunId>,
+    /// Los que esperaban en un grupo de `concurrency` y pasan a correr porque el que lo ocupaba
+    /// terminó (o se interrumpió): hay que arrancarlos.
+    pub started_in_groups: Vec<GroupHolder>,
 }
 
 impl Recovery {
@@ -208,6 +212,7 @@ impl Recovery {
         self.interrupted_jobs.is_empty()
             && self.cancelled_jobs.is_empty()
             && self.completed_runs.is_empty()
+            && self.started_in_groups.is_empty()
     }
 }
 

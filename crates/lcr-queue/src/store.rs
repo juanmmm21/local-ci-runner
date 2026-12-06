@@ -7,6 +7,7 @@ use lcr_exec::{Annotation, AnnotationLevel, JobConclusion, JobResult, LogEntry};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::error::QueueError;
+use crate::groups::settle_all;
 use crate::model::{
     JobId, NewJob, NewRun, Recovery, RunId, Status, StepId, StoredJob, StoredLogLine, StoredRun,
     StoredStep, conclude_run, corrupt, parse_job_conclusion, parse_phase, parse_step_conclusion,
@@ -264,6 +265,8 @@ impl Store {
     /// Cierra lo que dejó a medias un `lcr` que ya no corre: los jobs en curso cuyo proceso
     /// murió se dan por fallidos (interrumpidos), los que esperaban en ejecuciones atadas a ese
     /// proceso se cancelan, y las ejecuciones que se quedan sin nada pendiente se cierran.
+    /// Después, los grupos de `concurrency` sueltan a los que terminaron y dan el turno al
+    /// siguiente que esperaba ([`Recovery::started_in_groups`]).
     /// Las ejecuciones sin proceso dueño (las del demonio) conservan su cola para retomarla.
     pub fn recover_interrupted(&self) -> Result<Recovery, QueueError> {
         self.recover_with(process_alive)
@@ -345,6 +348,7 @@ impl Store {
                 recovery.completed_runs.push(run);
             }
         }
+        recovery.started_in_groups = settle_all(&tx)?;
         tx.commit()?;
         Ok(recovery)
     }
@@ -481,6 +485,20 @@ fn close_open_steps(tx: &Transaction<'_>, job: JobId, now: i64) -> Result<(), Qu
     Ok(())
 }
 
+/// Cierra la ejecución con una conclusión dada, sin calcularla de sus jobs.
+pub(crate) fn complete_run_as(
+    tx: &Transaction<'_>,
+    run: RunId,
+    conclusion: JobConclusion,
+    now: i64,
+) -> Result<(), QueueError> {
+    tx.execute(
+        "UPDATE runs SET status = 'completed', conclusion = ?2, completed_at = ?3 WHERE id = ?1",
+        params![run.0, conclusion.as_str(), now],
+    )?;
+    Ok(())
+}
+
 fn complete_run_in(
     tx: &Transaction<'_>,
     run: RunId,
@@ -496,10 +514,7 @@ fn complete_run_in(
         jobs.push((parse_job_conclusion(&conclusion)?, continue_on_error));
     }
     let conclusion = conclude_run(jobs);
-    tx.execute(
-        "UPDATE runs SET status = 'completed', conclusion = ?2, completed_at = ?3 WHERE id = ?1",
-        params![run.0, conclusion.as_str(), now],
-    )?;
+    complete_run_as(tx, run, conclusion, now)?;
     Ok(conclusion)
 }
 

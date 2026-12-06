@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::groups::GroupHolder;
 use crate::model::{JobId, RunId, Status};
 
 #[derive(Debug, Error)]
@@ -40,6 +41,8 @@ pub enum QueueError {
     RunCompleted { run: RunId, action: &'static str },
     #[error("run {run} still has {pending} job(s) queued or in progress")]
     RunPending { run: RunId, pending: u64 },
+    #[error("{holder} already waits or runs in the concurrency group {group:?}")]
+    AlreadyInGroup { holder: GroupHolder, group: String },
     /// Un valor que no encaja en el esquema: la base de datos se tocó a mano o está dañada.
     #[error("unexpected value {value:?} in {column} of the state database")]
     Corrupt { column: &'static str, value: String },

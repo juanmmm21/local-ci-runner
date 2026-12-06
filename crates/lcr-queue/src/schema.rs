@@ -7,7 +7,8 @@ use crate::error::QueueError;
 /// Migraciones en orden. La versión del esquema es cuántas hay aplicadas y se guarda en
 /// `PRAGMA user_version`: una migración nueva va siempre al final, nunca se edita una vieja
 /// (habría bases de datos que ya la tienen aplicada).
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY,
     repository TEXT NOT NULL,
@@ -79,7 +80,24 @@ CREATE TABLE log_lines (
     PRIMARY KEY (job_id, seq)
 ) WITHOUT ROWID;
 CREATE INDEX log_lines_step ON log_lines (step_id);
-"#];
+"#,
+    r#"
+CREATE TABLE concurrency_slots (
+    id INTEGER PRIMARY KEY,
+    repository TEXT NOT NULL,
+    group_key TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    run_id INTEGER UNIQUE REFERENCES runs (id) ON DELETE CASCADE,
+    job_id INTEGER UNIQUE REFERENCES jobs (id) ON DELETE CASCADE,
+    state TEXT NOT NULL CHECK (state IN ('running', 'pending')),
+    claimed_at INTEGER NOT NULL,
+    CHECK ((run_id IS NULL) != (job_id IS NULL))
+);
+CREATE UNIQUE INDEX concurrency_slots_running
+    ON concurrency_slots (repository, group_key) WHERE state = 'running';
+CREATE INDEX concurrency_slots_group ON concurrency_slots (repository, group_key, id);
+"#,
+];
 
 /// Versión del esquema que entiende este `lcr`.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

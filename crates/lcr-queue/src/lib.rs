@@ -1,5 +1,6 @@
 //! Estado persistente de `local-ci-runner`: ejecuciones, jobs, pasos y logs en SQLite, y el
-//! planificador que decide qué jobs de una ejecución corren y cuándo ([`Scheduler`]).
+//! planificador que decide qué jobs de una ejecución corren y cuándo ([`Scheduler`]), y los
+//! grupos de `concurrency` que comparten ejecuciones distintas ([`Store::claim_group`]).
 //!
 //! La base de datos sobrevive a reinicios: un `lcr` que arranca llama a
 //! [`Store::recover_interrupted`] y los jobs que se quedaron «en curso» con su proceso ya muerto
@@ -7,6 +8,7 @@
 //! guarda es el que ya viene enmascarado de `lcr-exec`.
 
 mod error;
+mod groups;
 mod model;
 mod recorder;
 mod scheduler;
@@ -14,6 +16,7 @@ mod schema;
 mod store;
 
 pub use error::QueueError;
+pub use groups::{Admission, Claim, GroupHolder, GroupSlot};
 pub use model::{
     JobId, NewJob, NewRun, Recovery, RunId, Status, StepId, StoredJob, StoredLogLine, StoredRun,
     StoredStep, conclude_run,
@@ -23,5 +26,7 @@ pub use scheduler::{Decision, Limits, ScheduleError, Scheduler, Unit, UnitId};
 pub use schema::SCHEMA_VERSION;
 pub use store::{DB_FILE_NAME, Store, default_path};
 
+#[cfg(test)]
+mod groups_tests;
 #[cfg(test)]
 mod tests;
