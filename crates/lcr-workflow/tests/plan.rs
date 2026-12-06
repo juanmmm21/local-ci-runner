@@ -2,11 +2,11 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use lcr_workflow::expr::{Contexts, ExprValue};
-use lcr_workflow::parse_workflow;
 use lcr_workflow::plan::{
-    PlanEntry, PlanError, PlannedJob, ResolvedConcurrency, plan_job, plan_workflow,
+    PlanEntry, PlanError, PlannedJob, ResolvedConcurrency, group_key, plan_job, plan_workflow,
     resolve_concurrency,
 };
+use lcr_workflow::{ConcurrencyQueue, parse_workflow};
 use serde_json::json;
 
 const WORKFLOW: &str = r#"
@@ -139,10 +139,12 @@ jobs:
             ResolvedConcurrency {
                 group: "deploy-refs/heads/main-eu".to_owned(),
                 cancel_in_progress: true,
+                queue: ConcurrencyQueue::Single,
             },
             ResolvedConcurrency {
                 group: "deploy-refs/heads/main-us".to_owned(),
                 cancel_in_progress: true,
+                queue: ConcurrencyQueue::Single,
             },
         ]
     );
@@ -175,6 +177,43 @@ jobs:
 }
 
 #[test]
+fn queue_max_with_a_cancel_expression_that_comes_true_is_an_error() {
+    let workflow = parse_workflow(
+        r#"
+on: push
+concurrency:
+  group: deploy
+  queue: max
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+jobs:
+  a:
+    runs-on: x
+    steps:
+      - run: echo
+"#,
+    )
+    .expect("workflow");
+    let concurrency = workflow.concurrency.as_ref().expect("concurrency");
+    let mut contexts = Contexts::new();
+    contexts.insert("github", ExprValue::from(json!({"ref": "refs/heads/dev"})));
+    let resolved = resolve_concurrency(concurrency, &contexts, "").expect("dev keeps the queue");
+    assert_eq!(resolved.queue, ConcurrencyQueue::Max);
+    assert!(!resolved.cancel_in_progress);
+
+    contexts.insert("github", ExprValue::from(json!({"ref": "refs/heads/main"})));
+    match resolve_concurrency(concurrency, &contexts, "") {
+        Err(PlanError::Invalid { field, .. }) => assert_eq!(field, "concurrency.queue"),
+        other => panic!("expected the queue/cancel conflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn group_keys_ignore_case() {
+    assert_eq!(group_key("Prod"), group_key("prod"));
+    assert_ne!(group_key("prod"), group_key("prod-eu"));
+}
+
+#[test]
 fn resolve_concurrency_reads_the_available_contexts() {
     let workflow = parse_workflow(
         "on: push\nconcurrency: ci-${{ github.ref }}\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n",
@@ -193,6 +232,7 @@ fn resolve_concurrency_reads_the_available_contexts() {
         ResolvedConcurrency {
             group: "ci-refs/heads/dev".to_owned(),
             cancel_in_progress: false,
+            queue: ConcurrencyQueue::Single,
         }
     );
 }

@@ -70,6 +70,38 @@ pub struct Defaults {
 pub struct Concurrency {
     pub group: String,
     pub cancel_in_progress: BoolOrExpr,
+    pub queue: ConcurrencyQueue,
+}
+
+/// `concurrency.queue`: cuántos pueden esperar a la vez en el grupo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConcurrencyQueue {
+    /// Uno como mucho: el que llega sustituye (cancela) al que esperaba. Lo de siempre.
+    #[default]
+    Single,
+    /// Hasta [`ConcurrencyQueue::MAX_PENDING`] en fila, por orden de llegada; los que no caben
+    /// se cancelan.
+    Max,
+}
+
+impl ConcurrencyQueue {
+    /// Tope de `queue: max` en GitHub.
+    pub const MAX_PENDING: usize = 100;
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConcurrencyQueue::Single => "single",
+            ConcurrencyQueue::Max => "max",
+        }
+    }
+
+    /// Cuántos pueden esperar en el grupo con esta política.
+    pub fn capacity(self) -> usize {
+        match self {
+            ConcurrencyQueue::Single => 1,
+            ConcurrencyQueue::Max => Self::MAX_PENDING,
+        }
+    }
 }
 
 /// Los permisos solo importan al pedir el token de la App; se guardan sin interpretar.

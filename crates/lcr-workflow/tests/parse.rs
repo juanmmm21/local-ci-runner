@@ -2,8 +2,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use lcr_workflow::{
-    ActionRef, BoolOrExpr, JobBody, Matrix, MatrixDimension, NumberOrExpr, Permissions,
-    ReusableSecrets, RunsOn, StepAction, WorkflowError, parse_action_ref, parse_workflow,
+    ActionRef, BoolOrExpr, ConcurrencyQueue, JobBody, Matrix, MatrixDimension, NumberOrExpr,
+    Permissions, ReusableSecrets, RunsOn, StepAction, WorkflowError, parse_action_ref,
+    parse_workflow,
 };
 use serde_json::json;
 
@@ -117,6 +118,7 @@ fn rvscope_ci_shape() {
     let concurrency = workflow.concurrency.as_ref().expect("concurrency");
     assert_eq!(concurrency.group, "ci-${{ github.ref }}");
     assert_eq!(concurrency.cancel_in_progress, BoolOrExpr::Literal(true));
+    assert_eq!(concurrency.queue, ConcurrencyQueue::Single);
     assert_eq!(workflow.env["CARGO_TERM_COLOR"], "always");
 
     let rust = &workflow.jobs["rust"];
@@ -384,6 +386,37 @@ fn errors_point_at_the_field() {
             "  a:\n    runs-on: x\n    timeout-minutes: soon\n    steps:\n      - run: echo\n"
         )),
         "jobs.a.timeout-minutes"
+    );
+}
+
+#[test]
+fn concurrency_queue_is_read_and_checked() {
+    let job = "jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n";
+    let workflow = parse_workflow(&format!(
+        "on: push\nconcurrency:\n  group: deploy\n  queue: max\n{job}"
+    ))
+    .expect("queue: max");
+    let concurrency = workflow.concurrency.as_ref().expect("concurrency");
+    assert_eq!(concurrency.queue, ConcurrencyQueue::Max);
+    assert_eq!(concurrency.cancel_in_progress, BoolOrExpr::Literal(false));
+
+    assert_eq!(
+        error_path(&format!(
+            "on: push\nconcurrency:\n  group: deploy\n  queue: all\n{job}"
+        )),
+        "concurrency.queue"
+    );
+    assert_eq!(
+        error_path(&format!(
+            "on: push\nconcurrency:\n  group: deploy\n  queue: max\n  cancel-in-progress: true\n{job}"
+        )),
+        "concurrency.queue"
+    );
+    assert_eq!(
+        error_path(
+            "on: push\njobs:\n  a:\n    runs-on: x\n    concurrency:\n      group: g\n      queue: 3\n    steps:\n      - run: echo\n"
+        ),
+        "jobs.a.concurrency.queue"
     );
 }
 

@@ -9,7 +9,8 @@ use crate::expr::{
 use crate::graph::{GraphError, job_stages};
 use crate::matrix::{Combination, MatrixError, combination_label, expand_matrix};
 use crate::model::{
-    BoolOrExpr, Concurrency, Job, JobBody, Matrix, MatrixDimension, NumberOrExpr, RunsOn, Workflow,
+    BoolOrExpr, Concurrency, ConcurrencyQueue, Job, JobBody, Matrix, MatrixDimension, NumberOrExpr,
+    RunsOn, Workflow,
 };
 
 #[derive(Debug, Error, PartialEq)]
@@ -64,12 +65,27 @@ pub struct PlannedJob {
     pub concurrency: Option<ResolvedConcurrency>,
 }
 
-/// El bloque `concurrency` de un job o workflow ya evaluado: el grupo como texto plano y si una
-/// entrada nueva cancela lo que ya corre en ese grupo (`cancel-in-progress`).
+/// El bloque `concurrency` de un job o workflow ya evaluado: el grupo como texto plano, si una
+/// entrada nueva cancela lo que ya corre en ese grupo (`cancel-in-progress`) y cuántos pueden
+/// esperar (`queue`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedConcurrency {
+    /// Tal como sale de evaluarlo, para enseñarlo; para comparar, [`Self::key`].
     pub group: String,
     pub cancel_in_progress: bool,
+    pub queue: ConcurrencyQueue,
+}
+
+impl ResolvedConcurrency {
+    /// El grupo para comparar: GitHub no distingue mayúsculas (`prod` y `Prod` son el mismo).
+    pub fn key(&self) -> String {
+        group_key(&self.group)
+    }
+}
+
+/// Forma canónica de un nombre de grupo de `concurrency` (sin distinguir mayúsculas).
+pub fn group_key(group: &str) -> String {
+    group.to_lowercase()
 }
 
 /// Evalúa el bloque `concurrency` con los contextos que haya: en un workflow son
@@ -102,9 +118,17 @@ pub fn resolve_concurrency(
             .map_err(expr_error("concurrency.cancel-in-progress"))?
             .is_truthy(),
     };
+    if cancel_in_progress && concurrency.queue == ConcurrencyQueue::Max {
+        return Err(PlanError::Invalid {
+            job: where_.to_owned(),
+            field: "concurrency.queue",
+            message: "`queue: max` cannot be combined with `cancel-in-progress: true`".to_owned(),
+        });
+    }
     Ok(ResolvedConcurrency {
         group,
         cancel_in_progress,
+        queue: concurrency.queue,
     })
 }
 

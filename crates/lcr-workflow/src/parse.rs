@@ -10,9 +10,9 @@ use serde_yaml_ng::{Mapping, Value};
 
 use crate::error::WorkflowError;
 use crate::model::{
-    ActionRef, BoolOrExpr, Concurrency, Container, Credentials, Defaults, Env, EventFilter, Job,
-    JobBody, Matrix, MatrixDimension, MatrixLiteral, NumberOrExpr, Permissions, ReusableSecrets,
-    RunsOn, Step, StepAction, Strategy, Triggers, Workflow, WorkflowInput,
+    ActionRef, BoolOrExpr, Concurrency, ConcurrencyQueue, Container, Credentials, Defaults, Env,
+    EventFilter, Job, JobBody, Matrix, MatrixDimension, MatrixLiteral, NumberOrExpr, Permissions,
+    ReusableSecrets, RunsOn, Step, StepAction, Strategy, Triggers, Workflow, WorkflowInput,
 };
 
 const WORKFLOW_KEYS: &[&str] = &[
@@ -605,17 +605,38 @@ fn opt_concurrency(map: &Mapping, path: &str) -> Result<Option<Concurrency>, Wor
     let conc_path = join(path, "concurrency");
     match value {
         Value::Mapping(conc_map) => {
-            check_keys(conc_map, &["group", "cancel-in-progress"], &conc_path)?;
+            check_keys(
+                conc_map,
+                &["group", "cancel-in-progress", "queue"],
+                &conc_path,
+            )?;
+            let cancel_in_progress = opt_bool_or_expr(conc_map, "cancel-in-progress", &conc_path)?
+                .unwrap_or(BoolOrExpr::Literal(false));
+            let queue_path = join(&conc_path, "queue");
+            let queue = match opt_string(conc_map, "queue", &conc_path)?.as_deref() {
+                None | Some("single") => ConcurrencyQueue::Single,
+                Some("max") => ConcurrencyQueue::Max,
+                Some(_) => return Err(invalid(&queue_path, "expected `single` or `max`")),
+            };
+            // GitHub rechaza la combinación al validar el workflow; si `cancel-in-progress` es
+            // una expresión, se comprueba al evaluarla (`resolve_concurrency`).
+            if queue == ConcurrencyQueue::Max && cancel_in_progress == BoolOrExpr::Literal(true) {
+                return Err(invalid(
+                    &queue_path,
+                    "`queue: max` cannot be combined with `cancel-in-progress: true`",
+                ));
+            }
             Ok(Some(Concurrency {
                 group: opt_string(conc_map, "group", &conc_path)?
                     .ok_or_else(|| invalid(&conc_path, "concurrency needs a `group`"))?,
-                cancel_in_progress: opt_bool_or_expr(conc_map, "cancel-in-progress", &conc_path)?
-                    .unwrap_or(BoolOrExpr::Literal(false)),
+                cancel_in_progress,
+                queue,
             }))
         }
         _ => Ok(Some(Concurrency {
             group: scalar_string(value, &conc_path)?,
             cancel_in_progress: BoolOrExpr::Literal(false),
+            queue: ConcurrencyQueue::Single,
         })),
     }
 }
