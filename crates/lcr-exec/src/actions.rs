@@ -9,6 +9,7 @@
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
 use lcr_workflow::{ACTION_MANIFEST_NAMES, ActionManifest, ActionRef, parse_action};
@@ -273,7 +274,10 @@ impl ActionStore {
             });
         }
         let archive = self.download(owner, repo, &sha, &reference).await?;
-        let staging = repo_dir.join(format!(".tmp-{sha}-{}", std::process::id()));
+        // El pid solo separa procesos; los jobs concurrentes de un mismo `lcr` necesitan además un
+        // número propio para no desempaquetar ni borrar en la carpeta de otro.
+        let download_id = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staging = repo_dir.join(format!(".tmp-{sha}-{}-{download_id}", std::process::id()));
         let unpack_staging = staging.clone();
         let unpack_reference = reference.clone();
         let top = tokio::task::spawn_blocking(move || {
@@ -698,6 +702,9 @@ fn pick_ref(refs: &[(String, String)], name: &str) -> Option<String> {
         .find_map(|candidate| find(&format!("{candidate}^{{}}")).or_else(|| find(candidate)))
 }
 
+/// Numera las descargas en curso de este proceso para que cada una tenga su carpeta temporal.
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn looks_like_short_sha(text: &str) -> bool {
     (7..40).contains(&text.len()) && text.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -880,6 +887,83 @@ mod tests {
         assert!(looks_like_short_sha("11bd719"));
         assert!(!looks_like_short_sha("v4"));
         assert!(!looks_like_short_sha("abc"));
+    }
+
+    /// Servidor de tarballs mínimo: espera a tener `clients` peticiones y responde a todas a la
+    /// vez, para que las descargas acaben juntas y se desempaqueten en paralelo.
+    async fn serve_tarball(archive: Vec<u8>, clients: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while sockets.len() < clients {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "request cut short");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                sockets.push(socket);
+            }
+            for mut socket in sockets {
+                let archive = archive.clone();
+                tokio::spawn(async move {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        archive.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&archive).await.unwrap();
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_jobs_download_the_same_action_without_clashing() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut entries = vec![(
+            "owner-repo-0123456/action.yml".to_owned(),
+            NODE_ACTION.to_owned(),
+        )];
+        for index in 0..400 {
+            entries.push((
+                format!("owner-repo-0123456/dist/file{index}.js"),
+                "x".repeat(2048),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_str()))
+            .collect();
+        let clients = 6;
+        let codeload = serve_tarball(tarball(&borrowed), clients).await;
+        let root = temp("concurrent");
+        let store = std::sync::Arc::new(
+            ActionStore::with_endpoints(root.clone(), "http://unused", "http://unused", &codeload)
+                .unwrap(),
+        );
+        let fetches: Vec<_> = (0..clients)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.fetch("owner", "repo", sha).await })
+            })
+            .collect();
+        for fetch in fetches {
+            let fetched = fetch.await.unwrap().unwrap();
+            assert!(fetched.dir.join("action.yml").is_file());
+            assert!(fetched.dir.join("dist/file399.js").is_file());
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("repos/owner/repo"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
     }
 
     #[test]
