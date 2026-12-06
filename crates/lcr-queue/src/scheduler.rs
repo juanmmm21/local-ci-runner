@@ -535,14 +535,14 @@ impl<'w> Scheduler<'w> {
             if max_parallel.is_some_and(|limit| self.count_running(Some(&job_id)) >= limit) {
                 continue;
             }
-            if let Some(group) = self.units[index].concurrency.clone() {
-                if self.group_holder(&group.group, UnitId(index)).is_some() {
+            if let Some(key) = self.units[index].concurrency.as_ref().map(|c| c.key()) {
+                if self.group_holder(&key, UnitId(index)).is_some() {
                     continue;
                 }
-                if claimed.contains(&group.group) {
+                if claimed.contains(&key) {
                     continue;
                 }
-                claimed.push(group.group.clone());
+                claimed.push(key);
             }
             self.units[index].state = UnitState::Running;
             running += 1;
@@ -557,26 +557,27 @@ impl<'w> Scheduler<'w> {
             let Some(group) = self.units[index].concurrency.clone() else {
                 continue;
             };
-            if !group.cancel_in_progress || cancelling.contains(&group.group) {
+            let key = group.key();
+            if !group.cancel_in_progress || cancelling.contains(&key) {
                 continue;
             }
-            if let Some(holder) = self.group_holder(&group.group, UnitId(index)) {
-                cancelling.push(group.group.clone());
+            if let Some(holder) = self.group_holder(&key, UnitId(index)) {
+                cancelling.push(key);
                 decisions.push(Decision::Cancel(holder));
             }
         }
         decisions
     }
 
-    /// Un job en curso (distinto de `except`) que ocupa el grupo `group`, si lo hay.
-    fn group_holder(&self, group: &str, except: UnitId) -> Option<UnitId> {
+    /// Un job en curso (distinto de `except`) que ocupa el grupo de clave `key`, si lo hay.
+    fn group_holder(&self, key: &str, except: UnitId) -> Option<UnitId> {
         self.units.iter().find_map(|unit| {
             (unit.id != except
                 && unit.state == UnitState::Running
                 && unit
                     .concurrency
                     .as_ref()
-                    .is_some_and(|concurrency| concurrency.group == group))
+                    .is_some_and(|concurrency| concurrency.key() == key))
             .then_some(unit.id)
         })
     }
@@ -1027,6 +1028,16 @@ jobs:
         finish(&mut scheduler, second[0], JobConclusion::Success);
         assert!(scheduler.is_finished());
         assert_eq!(scheduler.conclusion(), JobConclusion::Success);
+    }
+
+    #[test]
+    fn group_names_ignore_case() {
+        // GitHub trata `deploy` y `Deploy` como el mismo grupo.
+        let workflow = workflow(&SERIAL.replacen("group: deploy", "group: Deploy", 1));
+        let mut scheduler = scheduler(&workflow, 4);
+        let first = started(&scheduler.decide());
+        assert_eq!(names(&scheduler, &first), ["deploy-staging"]);
+        assert!(scheduler.decide().is_empty(), "same group, different case");
     }
 
     #[test]
