@@ -11,6 +11,8 @@ config.local.toml
 
 # Claves privadas de la GitHub App
 *.pem
+# Clave RSA generada solo para los tests de lcr-github (ADR 0012); no vale para nada más.
+!crates/lcr-github/tests/fixtures/test-only-app-key*.pem
 
 # Configuración de editor / SO
 .vscode/
