@@ -172,6 +172,19 @@ fn parse_event_filter(
         ));
     }
 
+    for (key, patterns) in [
+        ("branches", &filter.branches),
+        ("branches-ignore", &filter.branches_ignore),
+        ("tags", &filter.tags),
+        ("tags-ignore", &filter.tags_ignore),
+        ("paths", &filter.paths),
+        ("paths-ignore", &filter.paths_ignore),
+    ] {
+        if let Some(patterns) = patterns {
+            crate::trigger::compile(patterns, path, key)?;
+        }
+    }
+
     if let Some(inputs) = get(map, "inputs") {
         let inputs_path = format!("{path}.inputs");
         let inputs_map = as_mapping(inputs, &inputs_path)?;

@@ -13,6 +13,7 @@ pub mod model;
 pub mod needs;
 mod parse;
 pub mod plan;
+pub mod trigger;
 
 pub use action::{
     ACTION_MANIFEST_NAMES, ActionInput, ActionManifest, ActionOutput, ActionRuns, CompositeAction,
@@ -21,3 +22,4 @@ pub use action::{
 pub use error::WorkflowError;
 pub use model::*;
 pub use parse::{parse_action_ref, parse_workflow};
+pub use trigger::{SkipReason, TriggerDecision, TriggerEvent};
