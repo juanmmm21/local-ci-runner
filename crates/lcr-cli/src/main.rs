@@ -1,6 +1,7 @@
 mod checkout;
 mod history;
 mod run;
+mod size;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -85,6 +86,13 @@ enum Command {
         /// History database to use instead of `$XDG_STATE_HOME/lcr/lcr.db`.
         #[arg(long, value_name = "PATH")]
         state_db: Option<PathBuf>,
+        /// Do not keep cargo, npm, pip and Go caches between runs of this repository.
+        #[arg(long, conflicts_with = "dep_cache_max")]
+        no_dep_cache: bool,
+        /// Most disk for the dependency caches of all repositories; the least recently used are
+        /// removed after the run when they go over it.
+        #[arg(long, value_name = "SIZE", default_value = "20G", value_parser = size::parse_size)]
+        dep_cache_max: u64,
     },
 }
 
@@ -111,6 +119,8 @@ fn main() -> ExitCode {
             inputs,
             no_history,
             state_db,
+            no_dep_cache,
+            dep_cache_max,
         } => load(&file).and_then(|workflow| {
             run::run(
                 &workflow,
@@ -125,6 +135,7 @@ fn main() -> ExitCode {
                     debug,
                     inputs,
                     max_jobs: max_jobs.map(usize::from),
+                    dep_cache_max: (!no_dep_cache).then_some(dep_cache_max),
                     history: match (no_history, state_db) {
                         (true, _) => None,
                         (false, Some(path)) => Some(run::HistoryTarget::Path(path)),

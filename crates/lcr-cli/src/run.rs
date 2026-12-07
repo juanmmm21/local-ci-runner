@@ -12,8 +12,9 @@ use futures_util::stream::FuturesUnordered;
 use indexmap::IndexMap;
 use lcr_exec::{
     ActionStore, ActionsRuntime, Annotation, AnnotationLevel, CancelHandle, CancelToken,
-    ContainerSpec, Engine, ImageMap, ImageStatus, JobConclusion, JobEnvironment, JobEvent,
-    JobResult, LogEntry, OutputStream, RunInfo, StepConclusion, StepResult, run_job,
+    ContainerSpec, DependencyCache, Engine, ImageMap, ImageStatus, JobConclusion, JobEnvironment,
+    JobEvent, JobResult, LogEntry, OutputStream, RunInfo, StepConclusion, StepResult, UsageMarks,
+    run_job,
 };
 use lcr_queue::{Decision, JobId, Limits, NewJob, NewRun, Scheduler, Unit, UnitId};
 use lcr_results::{JobGrant, ResultsServer};
@@ -23,6 +24,7 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::checkout::{Checkout, copy_checkout, inspect};
 use crate::history::History;
+use crate::size::format_size;
 
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
@@ -43,6 +45,8 @@ pub struct RunArgs {
     pub max_jobs: Option<usize>,
     /// `None` para no guardar historial.
     pub history: Option<HistoryTarget>,
+    /// Tope de las cachés de dependencias en volúmenes (ADR 0011); `None` para no usarlas.
+    pub dep_cache_max: Option<u64>,
 }
 
 /// Dónde va el historial: la base de datos por defecto o una dada con `--state-db`.
@@ -80,6 +84,7 @@ struct Shared<'a> {
     checkout: Option<&'a Checkout>,
     results: Option<&'a ResultsServer>,
     history: Option<&'a History>,
+    dep_cache: Option<&'a DependencyCache>,
     /// Con varios jobs a la vez sus logs se mezclan: cada línea lleva el nombre del job.
     prefixed: bool,
 }
@@ -150,6 +155,10 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         History::open(path, &new_run(&run, &args.file, &workspace))
     });
     let results = start_results(&engine).await;
+    let marks = UsageMarks::default_dir().map(UsageMarks::new);
+    let dep_cache = args
+        .dep_cache_max
+        .and_then(|_| dependency_cache(&run.repository, marks.clone()));
 
     let (interrupt_tx, mut interrupts) = tokio::sync::mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
@@ -176,6 +185,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         checkout: checkout.as_ref(),
         results: results.as_ref(),
         history: history.as_ref(),
+        dep_cache: dep_cache.as_ref(),
         prefixed: max_jobs > 1 && workflow_runs_several(workflow, args.job.as_deref()),
     };
     let runner_errors = drive(&mut scheduler, &shared, &mut interrupts).await;
@@ -205,6 +215,9 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         if let Err(error) = server.shutdown().await {
             eprintln!("warning: {error}");
         }
+    }
+    if let Some(max_bytes) = args.dep_cache_max {
+        prune_dependency_caches(&engine, marks.as_ref(), max_bytes).await;
     }
     for error in &runner_errors {
         eprintln!("error: {error}");
@@ -399,6 +412,7 @@ async fn run_unit(
     };
     let job_dir = copy.clone().unwrap_or_else(|| shared.workspace.to_owned());
     let mut spec = ContainerSpec::new(image, unit.name.clone(), job_dir.clone());
+    spec.dependency_cache = shared.dep_cache.cloned();
     match std::fs::metadata(&job_dir) {
         Ok(owner) => spec.workspace_owner = Some((owner.uid(), owner.gid())),
         Err(error) => {
@@ -497,6 +511,54 @@ fn print_artifacts(server: &ResultsServer, run_id: u64) {
             }
         }
         Err(error) => eprintln!("warning: cannot list the artifacts of this run: {error}"),
+    }
+}
+
+/// Cachés de dependencias del repo de la ejecución. Sin carpeta para las marcas de uso se usan
+/// igual: la limpieza solo las verá como antiguas.
+fn dependency_cache(repository: &str, marks: Option<UsageMarks>) -> Option<DependencyCache> {
+    match DependencyCache::new(repository) {
+        Ok(cache) => Some(match marks {
+            Some(marks) => cache.with_marks(marks),
+            None => {
+                println!(
+                    "[lcr] cannot find a cache directory (set HOME): dependency caches will look unused to the cleanup"
+                );
+                cache
+            }
+        }),
+        Err(error) => {
+            println!("[lcr] no dependency caches: {error}");
+            None
+        }
+    }
+}
+
+/// Borra los volúmenes de caché usados hace más tiempo si entre todos pasan de `max_bytes`. Una
+/// limpieza que falla no cambia el resultado de la ejecución: se avisa y ya.
+async fn prune_dependency_caches(engine: &Engine, marks: Option<&UsageMarks>, max_bytes: u64) {
+    match engine.prune_dependency_volumes(marks, max_bytes).await {
+        Ok(report) => {
+            if !report.removed.is_empty() {
+                println!(
+                    "\nremoved {} dependency cache volume(s), {} freed; {} left (limit {})",
+                    report.removed.len(),
+                    format_size(report.freed_bytes),
+                    format_size(report.total_bytes),
+                    format_size(max_bytes)
+                );
+            }
+            if !report.in_use.is_empty() {
+                println!(
+                    "dependency caches over the limit but in use by another job: {}",
+                    report.in_use.join(", ")
+                );
+            }
+            for warning in report.warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        Err(error) => eprintln!("warning: cannot clean the dependency caches: {error}"),
     }
 }
 
