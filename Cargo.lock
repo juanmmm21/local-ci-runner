@@ -1034,6 +1034,7 @@ dependencies = [
  "lcr-results",
  "lcr-workflow",
  "reqwest",
+ "serde",
  "serde_json",
  "sha2",
  "tar",

@@ -22,6 +22,7 @@ use crate::context::{
     CheckoutSkip, JobEnvironment, MAX_COMPOSITE_DEPTH, NodeRuntime, StepConclusion, StepError,
     StepPhase, StepRecord, StepsState,
 };
+use crate::dep_cache::{CacheVolume, DependencyCache};
 use crate::docker_action::DockerStepImage;
 use crate::step::{StepRun, kill_step, prepare_job_files, prepare_step_image, run_step};
 use crate::workflow_commands::{Annotation, AnnotationLevel, LogEntry, Masker};
@@ -267,6 +268,16 @@ pub async fn run_job(
     spec_with_actions
         .read_only_mounts
         .extend(job.action_mounts());
+    if let Some(cache) = &spec.dependency_cache {
+        spec_with_actions.cache_volumes = dependency_volumes(
+            engine,
+            &spec.image,
+            cache,
+            &mut setup_messages,
+            &mut on_event,
+        )
+        .await;
+    }
     let container = engine.start(&spec_with_actions).await?;
     let local = LocalActions {
         store: actions,
@@ -398,6 +409,78 @@ async fn fetch_tree(
 
 /// Baja las acciones remotas (también las de dentro de las compuestas) y anota las de
 /// `docker://`. Devuelve `false` si alguna no se pudo cargar: el error ya va en `messages`.
+/// Volúmenes de caché de dependencias del job (ADR 0011), ya creados y con el uso apuntado. Una
+/// caché es una ayuda: si Docker no la da, el job corre sin ella y lo dice en el log, como
+/// `actions/cache` cuando el servicio no responde.
+async fn dependency_volumes(
+    engine: &Engine,
+    image: &str,
+    cache: &DependencyCache,
+    messages: &mut Vec<LogEntry>,
+    on_event: &mut impl FnMut(JobEvent<'_>),
+) -> Vec<CacheVolume> {
+    let home = match engine.image_home(image).await {
+        Ok(Some(home)) => home,
+        Ok(None) => {
+            job_message(
+                messages,
+                on_event,
+                AnnotationLevel::Notice,
+                format!(
+                    "no dependency caches: the image `{image}` runs as a user without a known HOME"
+                ),
+            );
+            return Vec::new();
+        }
+        Err(error) => {
+            job_message(
+                messages,
+                on_event,
+                AnnotationLevel::Warning,
+                format!("no dependency caches: {error}"),
+            );
+            return Vec::new();
+        }
+    };
+    let volumes = cache.volumes(&home);
+    if let Err(error) = engine.ensure_volumes(&volumes).await {
+        job_message(
+            messages,
+            on_event,
+            AnnotationLevel::Warning,
+            format!("no dependency caches: {error}"),
+        );
+        return Vec::new();
+    }
+    if let Some(marks) = cache.marks() {
+        for volume in &volumes {
+            if let Err(error) = marks.touch(&volume.name) {
+                // Sin la marca el volumen parece viejo y la limpieza lo borraría antes de
+                // tiempo, pero el job puede usarlo igual.
+                job_message(
+                    messages,
+                    on_event,
+                    AnnotationLevel::Warning,
+                    format!(
+                        "cannot record the use of `{}` in {}: {error}",
+                        volume.name,
+                        marks.dir().display()
+                    ),
+                );
+            }
+        }
+    }
+    let kinds: Vec<&str> = volumes.iter().map(|volume| volume.kind.id()).collect();
+    let entry = LogEntry::Runner(format!(
+        "dependency caches of {} in {home}: {}",
+        cache.repo(),
+        kinds.join(", ")
+    ));
+    on_event(JobEvent::JobLog(&entry));
+    messages.push(entry);
+    volumes
+}
+
 async fn fetch_actions(
     store: &ActionStore,
     workspace: &Path,

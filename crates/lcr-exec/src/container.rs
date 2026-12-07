@@ -15,16 +15,21 @@ use bollard::body_full;
 use bollard::container::LogOutput;
 use bollard::errors::Error as DockerError;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, VolumeCreateRequest};
 use bollard::query_parameters::{
     BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
-    DownloadFromContainerOptionsBuilder, InspectContainerOptions, ListContainersOptionsBuilder,
-    LogsOptionsBuilder, RemoveContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    DataUsageOptions, DownloadFromContainerOptionsBuilder, InspectContainerOptions,
+    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    RemoveVolumeOptions, UploadToContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 use thiserror::Error;
 
 use crate::context::RUNNER_TEMP_DIR;
+use crate::dep_cache::{
+    CacheVolume, DEP_CACHE_LABEL, DependencyCache, UsageMarks, VolumeUsage, image_home,
+    select_evictions,
+};
 use crate::docker_action::ACTION_HOME_DIR;
 
 /// Etiqueta que marca un contenedor como de `lcr`; la limpieza nunca toca otros.
@@ -151,6 +156,11 @@ pub struct ContainerSpec {
     pub workspace_owner: Option<(u32, u32)>,
     /// Carpetas del host que el job ve de solo lectura (el código de las acciones).
     pub read_only_mounts: Vec<ReadOnlyMount>,
+    /// Cachés de dependencias del repo que se piden para el job (ADR 0011); [`crate::run_job`]
+    /// las convierte en [`ContainerSpec::cache_volumes`] según el `HOME` de la imagen.
+    pub dependency_cache: Option<DependencyCache>,
+    /// Volúmenes con nombre que se montan de lectura y escritura y sobreviven al contenedor.
+    pub cache_volumes: Vec<CacheVolume>,
 }
 
 /// Una carpeta del host montada de solo lectura dentro del contenedor.
@@ -170,6 +180,8 @@ impl ContainerSpec {
             limits: ResourceLimits::default(),
             workspace_owner: None,
             read_only_mounts: Vec::new(),
+            dependency_cache: None,
+            cache_volumes: Vec::new(),
         }
     }
 
@@ -182,6 +194,7 @@ impl ContainerSpec {
         owner_pid: u32,
     ) -> Result<ContainerCreateBody, ExecError> {
         self.limits.validate()?;
+        check_cache_volumes(&self.cache_volumes, workspace)?;
         let memory = i64::try_from(self.limits.memory_bytes)
             .map_err(|_| ExecError::InvalidLimits("memory is too large".to_owned()))?;
         let labels = HashMap::from([
@@ -222,6 +235,13 @@ impl ContainerSpec {
                 // Sin `source` Docker crea un volumen anónimo, que se va con el contenedor.
                 .chain(SHARED_DIRS.iter().map(|dir| Mount {
                     target: Some((*dir).to_owned()),
+                    typ: Some(MountType::VOLUME),
+                    read_only: Some(false),
+                    ..Default::default()
+                }))
+                .chain(self.cache_volumes.iter().map(|volume| Mount {
+                    target: Some(volume.target.clone()),
+                    source: Some(volume.name.clone()),
                     typ: Some(MountType::VOLUME),
                     read_only: Some(false),
                     ..Default::default()
@@ -276,6 +296,40 @@ fn checked_mounts(mounts: &[ReadOnlyMount]) -> Result<Vec<ReadOnlyMount>, ExecEr
             })
         })
         .collect()
+}
+
+/// Los volúmenes de caché van en rutas absolutas que no pisan las carpetas que pone `lcr`
+/// (workspace, acciones y las compartidas): si no, una caché taparía el checkout.
+fn check_cache_volumes(volumes: &[CacheVolume], workspace: &Path) -> Result<(), ExecError> {
+    let reserved: Vec<&Path> = [WORKSPACE_DIR, ACTIONS_DIR]
+        .into_iter()
+        .chain(SHARED_DIRS)
+        .map(Path::new)
+        .collect();
+    for volume in volumes {
+        let target = Path::new(&volume.target);
+        let invalid = |reason: &str| ExecError::InvalidWorkspace {
+            path: workspace.to_owned(),
+            reason: format!(
+                "cache volume `{}` at `{}` {reason}",
+                volume.name, volume.target
+            ),
+        };
+        if !target.is_absolute()
+            || target
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(invalid("must be mounted at an absolute path"));
+        }
+        if reserved
+            .iter()
+            .any(|dir| target.starts_with(dir) || dir.starts_with(target))
+        {
+            return Err(invalid("overlaps a directory of the runner"));
+        }
+    }
+    Ok(())
 }
 
 /// Comprueba que el workspace existe, es un directorio y no deja ver el socket de Docker.
@@ -466,6 +520,139 @@ impl Engine {
         }
     }
 
+    /// `HOME` de los pasos en `image` (ya presente), según su configuración (ver
+    /// [`image_home`]).
+    pub async fn image_home(&self, image: &str) -> Result<Option<String>, ExecError> {
+        let inspect = self
+            .docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+            .map_err(|error| ExecError::docker(format!("inspect image `{image}`"), error))?;
+        let config = inspect.config.unwrap_or_default();
+        Ok(image_home(
+            config.user.as_deref(),
+            &config.env.unwrap_or_default(),
+        ))
+    }
+
+    /// Crea los volúmenes de caché que falten. Crear uno que ya existe devuelve el existente,
+    /// así que dos jobs del mismo repo a la vez no chocan.
+    pub async fn ensure_volumes(&self, volumes: &[CacheVolume]) -> Result<(), ExecError> {
+        for volume in volumes {
+            let request = VolumeCreateRequest {
+                name: Some(volume.name.clone()),
+                labels: Some(volume.labels.clone()),
+                ..Default::default()
+            };
+            self.docker.create_volume(request).await.map_err(|error| {
+                ExecError::docker(format!("create volume `{}`", volume.name), error)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Tamaño, uso y montaje de los volúmenes de caché de dependencias de `lcr`. El tamaño lo
+    /// calcula Docker recorriendo cada volumen: no es una llamada barata.
+    pub async fn dependency_volumes(
+        &self,
+        marks: Option<&UsageMarks>,
+    ) -> Result<Vec<VolumeUsage>, ExecError> {
+        // Sin filtrar por tipo: `bollard` 0.22 no sabe codificar la lista de `type` en la URL
+        // («unsupported value»). Docker mide entonces también imágenes y contenedores.
+        let options = DataUsageOptions {
+            _type: None,
+            verbose: true,
+        };
+        let usage = self
+            .docker
+            .df(Some(options))
+            .await
+            .map_err(|error| ExecError::docker("measure the volumes", error))?;
+        let items = usage
+            .volume_usage
+            .and_then(|usage| usage.items)
+            .unwrap_or_default();
+        let mut volumes = Vec::new();
+        for item in items {
+            // Los elementos llegan sin tipar en esta versión de la API; uno que no se entiende
+            // no es una caché nuestra que se pueda medir, así que se deja en paz.
+            let Ok(volume) = serde_json::from_value::<DfVolume>(item) else {
+                continue;
+            };
+            let ours = volume.labels.as_ref().is_some_and(|labels| {
+                labels.get(MANAGED_LABEL).map(String::as_str) == Some("true")
+                    && labels.contains_key(DEP_CACHE_LABEL)
+            });
+            if !ours {
+                continue;
+            }
+            // Sin marca (se borró la carpeta, o falló al apuntarla) no se sabe cuándo se usó:
+            // es el primero en irse, y si hace falta se vuelve a llenar.
+            let last_used = marks
+                .and_then(|marks| marks.last_used(&volume.name))
+                .unwrap_or(UNIX_EPOCH);
+            let data = volume.usage_data.unwrap_or_default();
+            volumes.push(VolumeUsage {
+                name: volume.name,
+                // Docker da -1 si no lo ha podido medir: cuenta como vacío.
+                size_bytes: u64::try_from(data.size).unwrap_or(0),
+                last_used,
+                in_use: data.ref_count > 0,
+            });
+        }
+        Ok(volumes)
+    }
+
+    /// Borra los volúmenes de caché usados hace más tiempo hasta que el total quepa en
+    /// `max_bytes` ([`select_evictions`]). Uno que se monta entre la medida y el borrado lo
+    /// rechaza Docker y se queda.
+    pub async fn prune_dependency_volumes(
+        &self,
+        marks: Option<&UsageMarks>,
+        max_bytes: u64,
+    ) -> Result<PruneReport, ExecError> {
+        let volumes = self.dependency_volumes(marks).await?;
+        let sizes: HashMap<&str, u64> = volumes
+            .iter()
+            .map(|volume| (volume.name.as_str(), volume.size_bytes))
+            .collect();
+        let mut report = PruneReport {
+            total_bytes: volumes.iter().map(|volume| volume.size_bytes).sum(),
+            ..Default::default()
+        };
+        for name in select_evictions(&volumes, max_bytes) {
+            let options = RemoveVolumeOptions { force: false };
+            match self.docker.remove_volume(&name, Some(options)).await {
+                Ok(())
+                | Err(DockerError::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {
+                    let size = sizes.get(name.as_str()).copied().unwrap_or(0);
+                    report.total_bytes = report.total_bytes.saturating_sub(size);
+                    report.freed_bytes += size;
+                    if let Some(marks) = marks
+                        && let Err(error) = marks.forget(&name)
+                    {
+                        report
+                            .warnings
+                            .push(format!("cannot forget the use of `{name}`: {error}"));
+                    }
+                    report.removed.push(name);
+                }
+                Err(DockerError::DockerResponseServerError {
+                    status_code: 409, ..
+                }) => report.in_use.push(name),
+                Err(error) => {
+                    return Err(ExecError::docker(format!("remove volume `{name}`"), error));
+                }
+            }
+        }
+        Ok(report)
+    }
+
     /// Construye la imagen `tag` con el `dockerfile` de la carpeta `context` del host. Los
     /// enlaces simbólicos del contexto van como enlaces, sin seguirlos, igual que en
     /// [`JobContainer::copy_dir`]. La salida del constructor llega por `on_line`.
@@ -644,6 +831,34 @@ async fn force_remove(docker: &Docker, id: &str) -> Result<(), ExecError> {
         }) if message.contains("already in progress") => Ok(()),
         Err(error) => Err(ExecError::docker(format!("remove container `{id}`"), error)),
     }
+}
+
+/// Lo que hizo una limpieza de volúmenes de caché.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub removed: Vec<String>,
+    /// Elegidos para borrar pero montados en otro job en ese momento.
+    pub in_use: Vec<String>,
+    pub freed_bytes: u64,
+    /// Lo que ocupan los que quedan.
+    pub total_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+/// Un elemento de `VolumeUsage.Items` de `GET /system/df`.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DfVolume {
+    name: String,
+    labels: Option<HashMap<String, String>>,
+    usage_data: Option<DfUsageData>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DfUsageData {
+    size: i64,
+    ref_count: i64,
 }
 
 /// Contenedor de un job en marcha. Hay que llamar a [`JobContainer::remove`]; si se suelta sin
@@ -1320,6 +1535,40 @@ mod tests {
             mounts[1].target.as_deref(),
             Some("/github/actions/checkout")
         );
+    }
+
+    #[test]
+    fn cache_volumes_are_named_writable_mounts_that_avoid_runner_dirs() {
+        let cache = DependencyCache::new("juanmmm21/moneywatcher").expect("valid repo");
+        let mut spec = spec();
+        spec.cache_volumes = cache.volumes("/root");
+        let body = spec
+            .create_body(Path::new("/home/juan/repo"), &[], 1)
+            .expect("valid body");
+        let mounts = body
+            .host_config
+            .and_then(|host| host.mounts)
+            .expect("mounts");
+        let cached = &mounts[1 + SHARED_DIRS.len()..];
+        assert_eq!(cached.len(), spec.cache_volumes.len());
+        for (mount, volume) in cached.iter().zip(&spec.cache_volumes) {
+            assert_eq!(mount.typ, Some(MountType::VOLUME));
+            assert_eq!(mount.source.as_deref(), Some(volume.name.as_str()));
+            assert_eq!(mount.target.as_deref(), Some(volume.target.as_str()));
+            assert_eq!(mount.read_only, Some(false));
+        }
+
+        for home in ["/github/home", "/github/workspace", "relative", "/a/../b"] {
+            let mut spec = self::spec();
+            spec.cache_volumes = cache.volumes(home);
+            assert!(
+                matches!(
+                    spec.create_body(Path::new("/tmp"), &[], 1),
+                    Err(ExecError::InvalidWorkspace { .. })
+                ),
+                "HOME {home} should be rejected"
+            );
+        }
     }
 
     #[test]

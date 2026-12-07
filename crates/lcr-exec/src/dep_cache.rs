@@ -159,7 +159,10 @@ impl DependencyCache {
                 target: format!("{home}/{}", kind.home_path()),
                 kind,
                 labels: HashMap::from([
-                    (crate::container::MANAGED_LABEL.to_owned(), "true".to_owned()),
+                    (
+                        crate::container::MANAGED_LABEL.to_owned(),
+                        "true".to_owned(),
+                    ),
                     (DEP_CACHE_LABEL.to_owned(), kind.id().to_owned()),
                     (REPO_LABEL.to_owned(), self.repo.clone()),
                 ]),
@@ -246,7 +249,7 @@ impl UsageMarks {
 pub struct VolumeUsage {
     pub name: String,
     pub size_bytes: u64,
-    /// Último uso, o la creación si no hay marca.
+    /// Último uso; sin marca, `UNIX_EPOCH`.
     pub last_used: SystemTime,
     /// Montado en algún contenedor: no se puede borrar (Docker lo rechaza) y cuenta igual.
     pub in_use: bool,
@@ -337,7 +340,10 @@ mod tests {
         let cache = DependencyCache::new("o/r").unwrap();
         let volumes = cache.volumes("/root/");
         assert_eq!(volumes.len(), DepCacheKind::ALL.len());
-        let targets: Vec<&str> = volumes.iter().map(|volume| volume.target.as_str()).collect();
+        let targets: Vec<&str> = volumes
+            .iter()
+            .map(|volume| volume.target.as_str())
+            .collect();
         assert_eq!(
             targets,
             [
