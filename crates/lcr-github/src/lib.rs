@@ -2,11 +2,14 @@
 //! su clave privada → token de instalación renovado antes de caducar) y el token de cada job
 //! (`GITHUB_TOKEN`), limitado a su repositorio y a los permisos que pide el workflow.
 
+mod app;
 mod error;
 mod jwt;
 mod permissions;
 mod token;
+mod tokens;
 
+pub use app::{DEFAULT_API_URL, GithubApp, Installation, TokenRequest};
 pub use error::GithubError;
 pub use jwt::{APP_JWT_LIFETIME_SECS, AppCredentials, Clock, system_clock};
 pub use permissions::{
@@ -14,3 +17,4 @@ pub use permissions::{
     job_token_permissions,
 };
 pub use token::{AccessToken, InstallationToken};
+pub use tokens::{InstallationTokens, RENEW_MARGIN_SECS};
