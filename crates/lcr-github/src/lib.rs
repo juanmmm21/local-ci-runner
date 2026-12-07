@@ -4,8 +4,13 @@
 
 mod error;
 mod jwt;
+mod permissions;
 mod token;
 
 pub use error::GithubError;
 pub use jwt::{APP_JWT_LIFETIME_SECS, AppCredentials, Clock, system_clock};
+pub use permissions::{
+    Access, DEFAULT_JOB_PERMISSIONS, DropReason, DroppedPermission, JobTokenPermissions,
+    job_token_permissions,
+};
 pub use token::{AccessToken, InstallationToken};
