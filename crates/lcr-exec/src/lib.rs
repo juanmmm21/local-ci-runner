@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod container;
 pub mod context;
+pub mod dep_cache;
 pub mod diagnosis;
 pub mod docker_action;
 pub mod file_commands;
@@ -30,6 +31,10 @@ pub use context::{
     ActionsRuntime, CheckoutSkip, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime,
     PreparedStep, RunInfo, StepConclusion, StepError, StepPhase, StepRecord, StepScript,
     StepsState,
+};
+pub use dep_cache::{
+    CacheVolume, DEP_CACHE_LABEL, DepCacheError, DepCacheKind, DependencyCache, REPO_LABEL,
+    UsageMarks, VolumeUsage, image_home, select_evictions,
 };
 pub use diagnosis::{FailureHint, FailureHints};
 pub use docker_action::{ACTION_HOME_DIR, DockerRun, DockerStepImage, split_args};
