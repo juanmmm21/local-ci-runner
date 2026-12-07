@@ -1,11 +1,13 @@
 //! Lado GitHub de `local-ci-runner` (ADR 0012): autenticación de la GitHub App (JWT firmado con
 //! su clave privada → token de instalación renovado antes de caducar) y el token de cada job
-//! (`GITHUB_TOKEN`), limitado a su repositorio y a los permisos que pide el workflow.
+//! (`GITHUB_TOKEN`), limitado a su repositorio y a los permisos que pide el workflow. Y el sondeo
+//! de los repos con `ETag` (ADR 0013), que convierte sus cambios en eventos.
 
 mod app;
 mod error;
 mod jwt;
 mod permissions;
+mod snapshot;
 mod token;
 mod tokens;
 
@@ -16,5 +18,6 @@ pub use permissions::{
     Access, DEFAULT_JOB_PERMISSIONS, DropReason, DroppedPermission, JobTokenPermissions,
     job_token_permissions,
 };
+pub use snapshot::{PullRequest, PullRequestAction, RepoEvent, RepoSnapshot};
 pub use token::{AccessToken, InstallationToken};
 pub use tokens::{InstallationTokens, RENEW_MARGIN_SECS};
