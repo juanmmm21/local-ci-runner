@@ -6,6 +6,7 @@
 pub mod action;
 mod error;
 pub mod expr;
+pub mod filter;
 pub mod graph;
 pub mod matrix;
 pub mod model;
