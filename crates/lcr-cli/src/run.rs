@@ -47,6 +47,8 @@ pub struct RunArgs {
     pub history: Option<HistoryTarget>,
     /// Tope de las cachés de dependencias en volúmenes (ADR 0011); `None` para no usarlas.
     pub dep_cache_max: Option<u64>,
+    /// Tope de las entradas de `actions/cache` del servicio de resultados (ADR 0011).
+    pub actions_cache_max: u64,
 }
 
 /// Dónde va el historial: la base de datos por defecto o una dada con `--state-db`.
@@ -212,6 +214,18 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     }
     if let Some(server) = results {
         print_artifacts(&server, run.run_id);
+        match server.prune_cache(args.actions_cache_max) {
+            Ok(report) if report.removed > 0 => println!(
+                "removed {} actions/cache entr{}, {} freed; {} left (limit {})",
+                report.removed,
+                if report.removed == 1 { "y" } else { "ies" },
+                format_size(report.freed_bytes),
+                format_size(report.total_bytes),
+                format_size(args.actions_cache_max)
+            ),
+            Ok(_) => {}
+            Err(error) => eprintln!("warning: cannot clean the actions/cache entries: {error}"),
+        }
         if let Err(error) = server.shutdown().await {
             eprintln!("warning: {error}");
         }
