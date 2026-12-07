@@ -1,0 +1,31 @@
+[package]
+name = "lcr-github"
+description = "GitHub side of local-ci-runner: GitHub App authentication and per-job tokens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lcr-workflow.workspace = true
+lcr-results.workspace = true
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+lcr-workflow.workspace = true
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
+serde.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+indexmap.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net"] }
