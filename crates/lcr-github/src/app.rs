@@ -101,6 +101,10 @@ impl GithubApp {
         self
     }
 
+    pub(crate) fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
     pub fn now(&self) -> u64 {
         (self.clock)()
     }
@@ -192,7 +196,7 @@ impl GithubApp {
         Ok(self.request(method, endpoint, &jwt))
     }
 
-    fn request(&self, method: Method, endpoint: &str, bearer: &str) -> RequestBuilder {
+    pub(crate) fn request(&self, method: Method, endpoint: &str, bearer: &str) -> RequestBuilder {
         self.http
             .request(method, format!("{}{endpoint}", self.api_url))
             .bearer_auth(bearer)
@@ -201,14 +205,17 @@ impl GithubApp {
     }
 }
 
-async fn send(request: RequestBuilder, endpoint: &str) -> Result<reqwest::Response, GithubError> {
+pub(crate) async fn send(
+    request: RequestBuilder,
+    endpoint: &str,
+) -> Result<reqwest::Response, GithubError> {
     request.send().await.map_err(|source| GithubError::Http {
         endpoint: endpoint.to_owned(),
         source,
     })
 }
 
-async fn check_status(
+pub(crate) async fn check_status(
     response: reqwest::Response,
     endpoint: &str,
 ) -> Result<reqwest::Response, GithubError> {

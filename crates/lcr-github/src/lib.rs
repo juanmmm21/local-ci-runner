@@ -7,6 +7,7 @@ mod app;
 mod error;
 mod jwt;
 mod permissions;
+mod poll;
 mod snapshot;
 mod token;
 mod tokens;
@@ -18,6 +19,7 @@ pub use permissions::{
     Access, DEFAULT_JOB_PERMISSIONS, DropReason, DroppedPermission, JobTokenPermissions,
     job_token_permissions,
 };
+pub use poll::{PollReport, PolledEvent, RepoPoller};
 pub use snapshot::{PullRequest, PullRequestAction, RepoEvent, RepoSnapshot};
 pub use token::{AccessToken, InstallationToken};
 pub use tokens::{InstallationTokens, RENEW_MARGIN_SECS};
