@@ -222,6 +222,103 @@ impl CacheStore {
     }
 }
 
+/// Lo que hizo [`CacheStore::prune`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachePrune {
+    pub removed: usize,
+    pub freed_bytes: u64,
+    /// Lo que ocupan las entradas que quedan.
+    pub total_bytes: u64,
+}
+
+/// Una entrada publicada vista desde el disco, para la limpieza.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredEntry {
+    dir: PathBuf,
+    size_bytes: u64,
+    /// Fecha del archivo: la de la subida o la del último acierto ([`CacheStore::find`]).
+    last_used: SystemTime,
+}
+
+impl CacheStore {
+    /// Borra las entradas usadas hace más tiempo, de cualquier repo, hasta que todas juntas
+    /// quepan en `max_bytes`. Cada una sale primero de la caché con un `rename` a la carpeta de
+    /// subidas (nadie la encuentra a medio borrar) y luego se borra.
+    pub fn prune(&self, max_bytes: u64) -> Result<CachePrune, ResultsError> {
+        let mut entries = self.stored_entries()?;
+        let mut report = CachePrune {
+            total_bytes: entries.iter().map(|entry| entry.size_bytes).sum(),
+            ..Default::default()
+        };
+        entries.sort_by(|a, b| {
+            a.last_used
+                .cmp(&b.last_used)
+                .then(b.size_bytes.cmp(&a.size_bytes))
+                .then(a.dir.cmp(&b.dir))
+        });
+        for entry in entries {
+            if report.total_bytes <= max_bytes {
+                break;
+            }
+            let doomed = self.uploads_dir.join(format!("pruned-{}", random_hex(16)?));
+            match fs::rename(&entry.dir, &doomed) {
+                Ok(()) => discard(&doomed),
+                // Otro proceso de `lcr` la ha borrado ya: cuenta como hecho.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ResultsError::io(&entry.dir)(error)),
+            }
+            report.removed += 1;
+            report.freed_bytes += entry.size_bytes;
+            report.total_bytes = report.total_bytes.saturating_sub(entry.size_bytes);
+        }
+        Ok(report)
+    }
+
+    /// Las entradas publicadas: `<cache>/<owner>/<repo>/<ref>/<entrada>/archive`.
+    fn stored_entries(&self) -> Result<Vec<StoredEntry>, ResultsError> {
+        let mut dirs = vec![self.cache_dir.clone()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for dir in dirs {
+                next.extend(subdirs(&dir)?);
+            }
+            dirs = next;
+        }
+        let mut entries = Vec::new();
+        for dir in dirs {
+            let archive = dir.join(ARCHIVE_FILE);
+            let meta = match fs::metadata(&archive) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(ResultsError::io(&archive)(error)),
+            };
+            entries.push(StoredEntry {
+                size_bytes: meta.len(),
+                last_used: meta.modified().unwrap_or(UNIX_EPOCH),
+                dir,
+            });
+        }
+        Ok(entries)
+    }
+}
+
+/// Subcarpetas de `dir`; si desaparece mientras se lee (otra limpieza), ninguna.
+fn subdirs(dir: &Path) -> Result<Vec<PathBuf>, ResultsError> {
+    let listing = match fs::read_dir(dir) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(ResultsError::io(dir)(error)),
+    };
+    let mut dirs = Vec::new();
+    for item in listing {
+        let item = item.map_err(ResultsError::io(dir))?;
+        if item.file_type().map_err(ResultsError::io(dir))?.is_dir() {
+            dirs.push(item.path());
+        }
+    }
+    Ok(dirs)
+}
+
 impl Drop for CacheStore {
     fn drop(&mut self) {
         discard(&self.uploads_dir);
@@ -362,6 +459,63 @@ mod tests {
             .expect("publish");
         assert!(!upload.exists());
         published
+    }
+
+    fn age(store: &CacheStore, git_ref: &str, key: &str, secs_ago: u64) {
+        let archive = store
+            .entry_dir("juanmmm21/lcr", git_ref, key, "v1")
+            .join(ARCHIVE_FILE);
+        let file = fs::File::options()
+            .write(true)
+            .open(archive)
+            .expect("archive");
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(secs_ago))
+            .expect("mtime");
+    }
+
+    #[test]
+    fn prune_removes_least_recently_used_entries_until_under_the_limit() {
+        let root = temp_root("prune");
+        let store = CacheStore::open(&root).expect("open");
+        assert!(publish(&store, "refs/heads/main", "old", &[0; 40]));
+        assert!(publish(&store, "refs/heads/main", "hit", &[0; 30]));
+        assert!(publish(&store, "refs/heads/dev", "new", &[0; 20]));
+        age(&store, "refs/heads/main", "old", 3_000);
+        age(&store, "refs/heads/main", "hit", 2_000);
+        age(&store, "refs/heads/dev", "new", 1_000);
+        // Un acierto la rejuvenece: ahora la más vieja es «new».
+        let found = store
+            .find(
+                "juanmmm21/lcr",
+                &["refs/heads/main".to_owned()],
+                &keys(&["hit"]),
+                "v1",
+            )
+            .expect("find");
+        assert!(found.is_some());
+
+        assert_eq!(
+            store.prune(90).expect("prune"),
+            CachePrune {
+                removed: 0,
+                freed_bytes: 0,
+                total_bytes: 90
+            }
+        );
+        assert_eq!(
+            store.prune(35).expect("prune"),
+            CachePrune {
+                removed: 2,
+                freed_bytes: 60,
+                total_bytes: 30
+            }
+        );
+        assert!(store.contains("juanmmm21/lcr", "refs/heads/main", "hit", "v1"));
+        assert!(!store.contains("juanmmm21/lcr", "refs/heads/main", "old", "v1"));
+        assert!(!store.contains("juanmmm21/lcr", "refs/heads/dev", "new", "v1"));
+        assert_eq!(store.prune(0).expect("prune").total_bytes, 0);
+        drop(store);
+        fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]

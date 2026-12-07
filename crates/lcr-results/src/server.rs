@@ -25,7 +25,7 @@ use tokio_util::io::ReaderStream;
 use crate::ResultsError;
 use crate::artifact::{Artifact, ArtifactStore, NewArtifact, expiry};
 use crate::blob::{BlockRef, parse_block_list};
-use crate::cache::{CacheEntry, CacheStore, MAX_ENTRY_BYTES, discard, now_millis};
+use crate::cache::{CacheEntry, CachePrune, CacheStore, MAX_ENTRY_BYTES, discard, now_millis};
 use crate::time::{format_rfc3339, parse_rfc3339};
 use crate::token::{hex, issue_token, random_hex};
 
@@ -177,6 +177,12 @@ impl ResultsServer {
     /// Artefactos vivos de una ejecución, por id.
     pub fn artifacts(&self, run_id: u64) -> Result<Vec<Artifact>, ResultsError> {
         self.shared.artifacts.list(run_id, now_millis())
+    }
+
+    /// Borra las entradas de caché usadas hace más tiempo hasta caber en `max_bytes`
+    /// ([`CacheStore::prune`]).
+    pub fn prune_cache(&self, max_bytes: u64) -> Result<CachePrune, ResultsError> {
+        self.shared.cache.prune(max_bytes)
     }
 
     /// Deja de aceptar conexiones y espera a que terminen las que haya.

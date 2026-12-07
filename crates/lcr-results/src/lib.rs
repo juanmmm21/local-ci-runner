@@ -13,7 +13,7 @@ mod token;
 
 pub use artifact::{Artifact, ArtifactStore, DEFAULT_RETENTION_DAYS, NewArtifact, is_zip_mime};
 pub use blob::{BlockRef, parse_block_list};
-pub use cache::{CacheEntry, CacheStore, FoundEntry, MAX_ENTRY_BYTES, select_entry};
+pub use cache::{CacheEntry, CachePrune, CacheStore, FoundEntry, MAX_ENTRY_BYTES, select_entry};
 pub use error::ResultsError;
 pub use server::{JobAccess, JobGrant, ResultsServer};
 pub use time::{format_rfc3339, parse_rfc3339};
