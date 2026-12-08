@@ -7,6 +7,7 @@
 mod app;
 mod checks;
 mod error;
+mod fetch;
 mod jwt;
 mod permissions;
 mod poll;
