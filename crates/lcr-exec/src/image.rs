@@ -5,8 +5,25 @@ use std::fmt;
 
 use thiserror::Error;
 
-/// Imagen de `act` que imita al runner `ubuntu-24.04` de GitHub sin pesar 19 GB.
-pub const UBUNTU_24_04_IMAGE: &str = "catthehacker/ubuntu:act-24.04";
+/// Imagen de `act` que imita al runner `ubuntu-24.04` de GitHub sin pesar 19 GB; es la base de
+/// la de lcr.
+pub const ACT_24_04_IMAGE: &str = "catthehacker/ubuntu:act-24.04";
+
+/// Receta de la imagen de lcr para Ubuntu 24.04 (ADR 0002, opción B): `act-24.04` más Rust y las
+/// librerías de Chromium que el runner de GitHub trae de serie.
+pub const UBUNTU_24_04_DOCKERFILE: &str = include_str!("../images/ubuntu-24.04.Dockerfile");
+
+/// Nombre de la imagen de lcr para Ubuntu 24.04. Lleva el hash de la receta: si la receta
+/// cambia, la etiqueta también, y la imagen se vuelve a construir sola.
+pub fn ubuntu_24_04_image() -> String {
+    let hash = crate::docker_action::fnv1a(UBUNTU_24_04_DOCKERFILE.as_bytes()) & 0xffff_ffff_ffff;
+    format!("lcr-local/ubuntu:24.04-{hash:012x}")
+}
+
+/// La receta de una imagen que lcr construye en vez de descargar; `None` para las demás.
+pub fn builtin_dockerfile(image: &str) -> Option<&'static str> {
+    (image == ubuntu_24_04_image()).then_some(UBUNTU_24_04_DOCKERFILE)
+}
 pub const UBUNTU_22_04_IMAGE: &str = "catthehacker/ubuntu:act-22.04";
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -94,9 +111,10 @@ impl ImageMap {
     /// Las etiquetas de los runners alojados de GitHub que este PC puede imitar.
     pub fn github_hosted() -> Self {
         let mut images = BTreeMap::new();
+        let ubuntu_24_04 = ubuntu_24_04_image();
         for (label, image) in [
-            ("ubuntu-latest", UBUNTU_24_04_IMAGE),
-            ("ubuntu-24.04", UBUNTU_24_04_IMAGE),
+            ("ubuntu-latest", ubuntu_24_04.as_str()),
+            ("ubuntu-24.04", ubuntu_24_04.as_str()),
             ("ubuntu-22.04", UBUNTU_22_04_IMAGE),
         ] {
             images.insert(label.to_owned(), image.to_owned());
@@ -186,15 +204,15 @@ mod tests {
     }
 
     #[test]
-    fn ubuntu_labels_map_to_act_images() {
+    fn ubuntu_labels_map_to_the_default_images() {
         let map = ImageMap::github_hosted();
         assert_eq!(
             map.resolve(&labels(&["ubuntu-latest"])),
-            Ok(UBUNTU_24_04_IMAGE)
+            Ok(ubuntu_24_04_image().as_str())
         );
         assert_eq!(
             map.resolve(&labels(&["ubuntu-24.04"])),
-            Ok(UBUNTU_24_04_IMAGE)
+            Ok(ubuntu_24_04_image().as_str())
         );
         assert_eq!(
             map.resolve(&labels(&["ubuntu-22.04"])),
@@ -203,11 +221,26 @@ mod tests {
     }
 
     #[test]
+    fn the_lcr_image_is_built_from_its_recipe_and_named_by_it() {
+        let image = ubuntu_24_04_image();
+        assert!(image.starts_with("lcr-local/ubuntu:24.04-"), "{image}");
+        assert_eq!(image, ubuntu_24_04_image());
+        let recipe = builtin_dockerfile(&image).unwrap_or_default();
+        assert!(recipe.contains(&format!("FROM {ACT_24_04_IMAGE}")));
+        assert!(recipe.contains("rustup") && recipe.contains("libnspr4"));
+        assert_eq!(builtin_dockerfile(ACT_24_04_IMAGE), None);
+        assert_eq!(
+            builtin_dockerfile("lcr-local/ubuntu:24.04-000000000000"),
+            None
+        );
+    }
+
+    #[test]
     fn labels_are_case_insensitive() {
         let map = ImageMap::github_hosted();
         assert_eq!(
             map.resolve(&labels(&["Ubuntu-Latest"])),
-            Ok(UBUNTU_24_04_IMAGE)
+            Ok(ubuntu_24_04_image().as_str())
         );
     }
 
@@ -216,7 +249,7 @@ mod tests {
         let map = ImageMap::github_hosted();
         assert_eq!(
             map.resolve(&labels(&["ubuntu-latest", "ubuntu-24.04"])),
-            Ok(UBUNTU_24_04_IMAGE)
+            Ok(ubuntu_24_04_image().as_str())
         );
     }
 
