@@ -31,7 +31,6 @@ struct Case {
 }
 
 const SKIPPED_CHECKOUT: &str = "skipped: the workspace already holds the local checkout of";
-const MISSING_TOOL: &str = "is not installed in the job image";
 
 const LLM_EVAL_HARNESS: (&str, &str) = (
     "llm-eval-harness",
@@ -245,28 +244,23 @@ fn fleet_check_ubuntu_passes_and_macos_is_unsupported() {
     ));
 }
 
-/// El Chromium de Playwright necesita librerías que el runner de GitHub trae y la imagen
-/// `act-24.04` no (ADR 0002).
+/// El Chromium de Playwright necesita librerías que `act-24.04` no trae; la imagen de lcr sí
+/// (ADR 0002, opción B).
 #[test]
 #[ignore = "needs Docker and network access; slow"]
-fn rvscope_web_misses_chromium_libraries_in_the_image() {
-    run(&case(
-        "rvscope-ci.yml",
-        RVSCOPE,
-        "web",
-        Expect::Failure(&["the shared library `libnspr4.so` is missing from the job image"]),
-    ));
+fn rvscope_web_runs_chromium_in_the_lcr_image() {
+    run(&case("rvscope-ci.yml", RVSCOPE, "web", Expect::Success));
 }
 
-/// `cargo` viene de serie en el runner de GitHub y no en `act-24.04` (ADR 0002).
+/// `cargo` viene de serie en el runner de GitHub y en la imagen de lcr (ADR 0002, opción B).
 #[test]
 #[ignore = "needs Docker and network access; slow"]
-fn bplus_lint_misses_cargo_in_the_image() {
+fn bplus_lint_finds_cargo_in_the_lcr_image() {
     run(&case(
         "bplus-tree-native-wheels.yml",
         BPLUS,
         "lint",
-        Expect::Failure(&[MISSING_TOOL, "`cargo`"]),
+        Expect::Success,
     ));
 }
 
