@@ -300,7 +300,7 @@ pub(crate) async fn check_status(
     })
 }
 
-async fn read_json<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn read_json<T: for<'de> Deserialize<'de>>(
     response: reqwest::Response,
     endpoint: &str,
 ) -> Result<T, GithubError> {
