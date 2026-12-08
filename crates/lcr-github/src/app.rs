@@ -252,10 +252,21 @@ impl GithubApp {
     }
 
     pub(crate) fn request(&self, method: Method, endpoint: &str, bearer: &str) -> RequestBuilder {
+        self.request_accepting(method, endpoint, bearer, "application/vnd.github+json")
+    }
+
+    /// Como [`Self::request`] con otro `Accept` (el contenido crudo de un fichero, por ejemplo).
+    pub(crate) fn request_accepting(
+        &self,
+        method: Method,
+        endpoint: &str,
+        bearer: &str,
+        accept: &str,
+    ) -> RequestBuilder {
         self.http
             .request(method, format!("{}{endpoint}", self.api_url))
             .bearer_auth(bearer)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .header("X-GitHub-Api-Version", API_VERSION)
     }
 }
