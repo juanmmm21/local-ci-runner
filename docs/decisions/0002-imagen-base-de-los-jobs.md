@@ -1,6 +1,6 @@
 # ADR 0002 — Imagen base de los jobs y mapa de etiquetas `runs-on`
 
-- Estado: aceptada
+- Estado: aceptada, revisada el 2026-12-08 (ver «Revisión»)
 - Fecha: 2026-12-02
 
 ## Contexto
@@ -52,3 +52,24 @@ Candidatas (tamaños comprimidos en Docker Hub, 2026-12-02):
   aparezcan con los workflows reales se apuntan en la prueba de compatibilidad de la Fase 3.
 - Las combinaciones de matriz de macOS de un mismo job se informan como no soportadas mientras las
   de Ubuntu corren con normalidad.
+
+## Revisión del 2026-12-08: la imagen completa
+
+La prueba de compatibilidad de la Fase 3 (2026-12-04) dio la medida de lo que le falta a
+`act-24.04`: no trae `cargo` ni las librerías compartidas de Chromium que sí tiene el runner de
+GitHub, y por eso fallan `bplus/lint`, `bplus/build` y `rvscope/web` sin que sea culpa de los
+proyectos. Se plantearon tres salidas: seguir con `act-24.04` (esos jobs fallan con el motivo),
+una imagen propia sobre `act-24.04` con Rust y las librerías de Chromium (1–2 GB más, a mantener)
+o la réplica completa.
+
+**Juan eligió la réplica completa: `ubuntu-latest` y `ubuntu-24.04` →
+`catthehacker/ubuntu:full-24.04`** (19,1 GB comprimida en Docker Hub el 2026-12-08, unos 60 GB
+descomprimida; Docker guarda las dos, así que pide unos 80 GB libres). Es lo que más se parece al
+runner de GitHub y quita la necesidad de mantener una imagen propia.
+
+Hasta que haya sitio en el PC (el 2026-12-08 quedan 17 GB libres en `/`), **el valor por defecto
+sigue siendo `act-24.04`**: cambiarlo ahora haría que la primera ejecución intentara bajar 19 GB y
+llenara el disco. El cambio de imagen por defecto se hace en `lcr-exec/src/image.rs` cuando Juan
+libere espacio; mientras, `--image ubuntu-latest=catthehacker/ubuntu:full-24.04` ya sirve para
+probarla a mano. `ubuntu-22.04` pasará a `full-22.04` en el mismo cambio. Lo demás de este ADR
+(mapa configurable, etiquetas sin mayúsculas, lo no soportado con su motivo) no cambia.
