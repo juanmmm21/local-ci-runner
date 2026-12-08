@@ -1,4 +1,5 @@
 mod checkout;
+mod checks;
 mod github;
 mod history;
 mod run;
@@ -99,6 +100,17 @@ enum Command {
         /// used are removed after the run when they go over it.
         #[arg(long, value_name = "SIZE", default_value = "20G", value_parser = size::parse_size)]
         actions_cache_max: u64,
+        /// Report each job as a check run of the GitHub App on the commit being tested (needs a
+        /// clean, pushed checkout).
+        #[arg(long, requires = "app_id")]
+        checks: bool,
+        /// The GitHub App's ID, for --checks.
+        #[arg(long, env = "LCR_GITHUB_APP_ID")]
+        app_id: Option<String>,
+        /// The GitHub App's private key, for --checks (default:
+        /// `~/.config/lcr/github-app.private-key.pem`).
+        #[arg(long, env = "LCR_GITHUB_APP_KEY", value_name = "PATH")]
+        app_key: Option<PathBuf>,
     },
     /// Talk to GitHub as the GitHub App.
     Github {
@@ -153,6 +165,9 @@ fn main() -> ExitCode {
             no_dep_cache,
             dep_cache_max,
             actions_cache_max,
+            checks,
+            app_id,
+            app_key,
         } => load(&file).and_then(|workflow| {
             run::run(
                 &workflow,
@@ -169,6 +184,13 @@ fn main() -> ExitCode {
                     max_jobs: max_jobs.map(usize::from),
                     dep_cache_max: (!no_dep_cache).then_some(dep_cache_max),
                     actions_cache_max,
+                    checks: match (checks, app_id) {
+                        (true, Some(app_id)) => Some(checks::CheckTarget {
+                            app_id,
+                            key: app_key.unwrap_or_else(github::default_key_path),
+                        }),
+                        _ => None,
+                    },
                     history: match (no_history, state_db) {
                         (true, _) => None,
                         (false, Some(path)) => Some(run::HistoryTarget::Path(path)),

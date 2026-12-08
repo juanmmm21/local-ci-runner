@@ -23,6 +23,9 @@ use lcr_workflow::expr::{Contexts, ExprValue};
 use serde_json::{Value as JsonValue, json};
 
 use crate::checkout::{Checkout, copy_checkout, inspect};
+use crate::checks::{
+    CheckReporter, CheckTarget, JobLog, check_conclusion, job_output, not_run_output,
+};
 use crate::history::History;
 use crate::size::format_size;
 
@@ -49,6 +52,8 @@ pub struct RunArgs {
     pub dep_cache_max: Option<u64>,
     /// Tope de las entradas de `actions/cache` del servicio de resultados (ADR 0011).
     pub actions_cache_max: u64,
+    /// Publicar cada job como check run de la GitHub App (ADR 0014).
+    pub checks: Option<CheckTarget>,
 }
 
 /// Dónde va el historial: la base de datos por defecto o una dada con `--state-db`.
@@ -87,6 +92,7 @@ struct Shared<'a> {
     results: Option<&'a ResultsServer>,
     history: Option<&'a History>,
     dep_cache: Option<&'a DependencyCache>,
+    checks: Option<&'a CheckReporter>,
     /// Con varios jobs a la vez sus logs se mezclan: cada línea lleva el nombre del job.
     prefixed: bool,
 }
@@ -94,8 +100,8 @@ struct Shared<'a> {
 /// Cómo acabó un job que se lanzó.
 enum UnitEnd {
     Ran(JobResult),
-    /// No se pudo correr; el motivo ya está en su log.
-    NotRun,
+    /// No se pudo correr; el motivo ya está en su log y va al check.
+    NotRun(String),
     /// Docker o el runner fallaron: el job cuenta como fallido y se avisa al final.
     RunnerError(String),
 }
@@ -124,6 +130,14 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
     };
     let inputs = parse_inputs(&args.inputs)?;
     let run = run_info(workflow, args, &workspace, checkout.as_ref(), &inputs);
+    let checks = match &args.checks {
+        Some(target) => {
+            let reporter = CheckReporter::connect(target, &run, &workspace, &args.file).await?;
+            println!("[lcr] reporting checks on {}", reporter.commit_url());
+            Some(reporter)
+        }
+        None => None,
+    };
     let max_jobs = args.max_jobs.unwrap_or_else(default_max_jobs);
     if args.bind && max_jobs > 1 && workflow_runs_several(workflow, args.job.as_deref()) {
         // Con `--bind` todos los jobs escriben en la misma carpeta: a la vez se pisarían.
@@ -188,6 +202,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         results: results.as_ref(),
         history: history.as_ref(),
         dep_cache: dep_cache.as_ref(),
+        checks: checks.as_ref(),
         prefixed: max_jobs > 1 && workflow_runs_several(workflow, args.job.as_deref()),
     };
     let runner_errors = drive(&mut scheduler, &shared, &mut interrupts).await;
@@ -270,6 +285,9 @@ async fn drive(
                     {
                         records.insert(id, record);
                     }
+                    if let (Some(checks), Some(unit)) = (shared.checks, scheduler.unit(id)) {
+                        checks.queued(id, &unit.name).await;
+                    }
                 }
                 Decision::Start(id) => {
                     let Some(unit) = scheduler.unit(id).cloned() else {
@@ -303,6 +321,19 @@ async fn drive(
                     if let (Some(history), Some(record)) = (shared.history, records.get(&unit)) {
                         history.not_started(*record, conclusion, &reason);
                     }
+                    if let (Some(checks), Some(name)) = (
+                        shared.checks,
+                        scheduler.unit(unit).map(|unit| unit.name.clone()),
+                    ) {
+                        checks
+                            .completed(
+                                unit,
+                                &name,
+                                check_conclusion(conclusion),
+                                &not_run_output(conclusion, &reason),
+                            )
+                            .await;
+                    }
                 }
             }
         }
@@ -323,7 +354,7 @@ async fn drive(
                         result.continue_on_error,
                         result.outputs,
                     ),
-                    UnitEnd::NotRun => {
+                    UnitEnd::NotRun(_) => {
                         scheduler.finished(id, JobConclusion::Failure, false, IndexMap::new());
                     }
                     UnitEnd::RunnerError(error) => {
@@ -337,13 +368,43 @@ async fn drive(
     }
 }
 
-/// Corre un job concreto: imagen, copia del checkout, entorno con su `needs`, servicio de
-/// resultados e historial.
+/// Corre un job y, con `--checks`, lleva su check run de en curso a resultado.
 async fn run_unit(
     shared: &Shared<'_>,
     unit: &Unit,
     token: CancelToken,
     record: Option<JobId>,
+) -> UnitEnd {
+    let Some(checks) = shared.checks else {
+        return run_unit_inner(shared, unit, token, record, None).await;
+    };
+    checks.started(unit.id, &unit.name).await;
+    let mut log = JobLog::default();
+    let end = run_unit_inner(shared, unit, token, record, Some(&mut log)).await;
+    let (conclusion, output) = match &end {
+        UnitEnd::Ran(result) => (
+            check_conclusion(result.conclusion),
+            job_output(result, &log, checks.workflow_path()),
+        ),
+        UnitEnd::NotRun(reason) | UnitEnd::RunnerError(reason) => (
+            check_conclusion(JobConclusion::Failure),
+            not_run_output(JobConclusion::Failure, reason),
+        ),
+    };
+    checks
+        .completed(unit.id, &unit.name, conclusion, &output)
+        .await;
+    end
+}
+
+/// Corre un job concreto: imagen, copia del checkout, entorno con su `needs`, servicio de
+/// resultados e historial.
+async fn run_unit_inner(
+    shared: &Shared<'_>,
+    unit: &Unit,
+    token: CancelToken,
+    record: Option<JobId>,
+    mut check_log: Option<&mut JobLog>,
 ) -> UnitEnd {
     let printer = Printer {
         debug: shared.args.debug,
@@ -363,8 +424,9 @@ async fn run_unit(
     let image = match shared.image_map.resolve(&unit.runs_on) {
         Ok(image) => image.to_owned(),
         Err(reason) => {
-            not_run(JobConclusion::Failure, &format!("unsupported: {reason}"));
-            return UnitEnd::NotRun;
+            let reason = format!("unsupported: {reason}");
+            not_run(JobConclusion::Failure, &reason);
+            return UnitEnd::NotRun(reason);
         }
     };
     printer.line(&format!("  image {image}"));
@@ -394,8 +456,9 @@ async fn run_unit(
     ) {
         Ok(environment) => environment,
         Err(error) => {
-            not_run(JobConclusion::Failure, &error.to_string());
-            return UnitEnd::NotRun;
+            let reason = error.to_string();
+            not_run(JobConclusion::Failure, &reason);
+            return UnitEnd::NotRun(reason);
         }
     };
     // Se revoca al soltarlo, al acabar el job.
@@ -456,6 +519,9 @@ async fn run_unit(
         |event| {
             if let Some(live) = live.as_mut() {
                 live.record(&event);
+            }
+            if let Some(log) = check_log.as_deref_mut() {
+                log.record(&event);
             }
             printer.event(event);
         },
