@@ -53,23 +53,37 @@ Candidatas (tamaños comprimidos en Docker Hub, 2026-12-02):
 - Las combinaciones de matriz de macOS de un mismo job se informan como no soportadas mientras las
   de Ubuntu corren con normalidad.
 
-## Revisión del 2026-12-08: la imagen completa
+## Revisión del 2026-12-08: imagen propia sobre `act-24.04`
 
 La prueba de compatibilidad de la Fase 3 (2026-12-04) dio la medida de lo que le falta a
 `act-24.04`: no trae `cargo` ni las librerías compartidas de Chromium que sí tiene el runner de
-GitHub, y por eso fallan `bplus/lint`, `bplus/build` y `rvscope/web` sin que sea culpa de los
-proyectos. Se plantearon tres salidas: seguir con `act-24.04` (esos jobs fallan con el motivo),
-una imagen propia sobre `act-24.04` con Rust y las librerías de Chromium (1–2 GB más, a mantener)
-o la réplica completa.
+GitHub, y por eso fallaban `bplus/lint` y `rvscope/web` sin que fuera culpa de los proyectos. Se
+plantearon tres salidas: A, seguir con `act-24.04` (esos jobs fallan con el motivo); B, una imagen
+propia sobre `act-24.04` con Rust y las librerías de Chromium; C, la réplica completa
+`catthehacker/ubuntu:full-24.04`.
 
-**Juan eligió la réplica completa: `ubuntu-latest` y `ubuntu-24.04` →
-`catthehacker/ubuntu:full-24.04`** (19,1 GB comprimida en Docker Hub el 2026-12-08, unos 60 GB
-descomprimida; Docker guarda las dos, así que pide unos 80 GB libres). Es lo que más se parece al
-runner de GitHub y quita la necesidad de mantener una imagen propia.
+Juan prefería la C, pero pesa 19,1 GB comprimida y unos 60 GB en disco (pide ~80 GB libres) y en
+el PC quedan 17 GB; con eso, **eligió la B** («si no cabe, vamos con la B»).
 
-Hasta que haya sitio en el PC (el 2026-12-08 quedan 17 GB libres en `/`), **el valor por defecto
-sigue siendo `act-24.04`**: cambiarlo ahora haría que la primera ejecución intentara bajar 19 GB y
-llenara el disco. El cambio de imagen por defecto se hace en `lcr-exec/src/image.rs` cuando Juan
-libere espacio; mientras, `--image ubuntu-latest=catthehacker/ubuntu:full-24.04` ya sirve para
-probarla a mano. `ubuntu-22.04` pasará a `full-22.04` en el mismo cambio. Lo demás de este ADR
-(mapa configurable, etiquetas sin mayúsculas, lo no soportado con su motivo) no cambia.
+1. **`ubuntu-latest` y `ubuntu-24.04` → `lcr-local/ubuntu:24.04-<hash>`**, construida por `lcr`
+   la primera vez que hace falta con la receta `crates/lcr-exec/images/ubuntu-24.04.Dockerfile`,
+   que va dentro del binario: `act-24.04` + `rustup` (estable, `rustfmt`, `clippy`, en
+   `/root/.cargo` y `/root/.rustup` como en el `HOME` del runner) + las librerías de
+   `playwright install-deps chromium` de Ubuntu 24.04, `xvfb` y fuentes. Ocupa unos 3,5 GB con su
+   base (2,3 GB de esta).
+2. **La etiqueta lleva el hash de la receta**: si cambia, se construye sola la nueva. No se
+   publica en ningún registro (no hay que mantener un repo de imágenes ni gastar CI en ella); para
+   refrescar la base basta con borrarla.
+3. `ubuntu-22.04` sigue en `act-22.04`: ningún workflow de Juan la usa.
+4. **Cada job tiene 4 CPU, como el runner de GitHub, fijadas a núcleos propios** (`cpuset`):
+   con 2 CPU y viendo los 16 núcleos del PC, Playwright abría 8 procesos y el análisis de
+   accesibilidad de rvscope agotaba sus 30 s; con 4 pasa en 87 s. Node cuenta núcleos con
+   `os.cpus()`, que no mira el `cpuset`, así que lo que arregla eso es el límite, no el reparto;
+   el reparto sí arregla `nproc` y `make -j`. Para que el PC siga siendo de uso diario, de serie
+   corren a la vez los jobs que caben en la mitad de los núcleos (2 en este PC).
+
+Si un día hay sitio, la C sigue a un `--image ubuntu-latest=catthehacker/ubuntu:full-24.04`, o se
+cambia aquí el valor por defecto.
+
+Resultado: la prueba de compatibilidad pasa 9/9, con `bplus/lint` y `rvscope/web` ya en verde
+sin tocar sus workflows.
