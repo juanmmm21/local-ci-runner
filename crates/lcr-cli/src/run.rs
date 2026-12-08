@@ -18,8 +18,8 @@ use lcr_exec::{
 };
 use lcr_queue::{Decision, JobId, Limits, NewJob, NewRun, Scheduler, Unit, UnitId};
 use lcr_results::{JobGrant, ResultsServer};
-use lcr_workflow::Workflow;
 use lcr_workflow::expr::{Contexts, ExprValue};
+use lcr_workflow::{DispatchInputs, Workflow, resolve_dispatch_inputs};
 use serde_json::{Value as JsonValue, json};
 
 use crate::checkout::{Checkout, copy_checkout, inspect};
@@ -128,7 +128,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
             ));
         }
     };
-    let inputs = parse_inputs(&args.inputs)?;
+    let inputs = dispatch_inputs(workflow, &args.event, &args.inputs)?;
     let run = run_info(workflow, args, &workspace, checkout.as_ref(), &inputs);
     let checks = match &args.checks {
         Some(target) => {
@@ -696,6 +696,26 @@ fn job_grant(run: &RunInfo) -> JobGrant {
     }
 }
 
+/// Las entradas de un lanzamiento manual, comprobadas como lo hace GitHub (ADR 0015). Sin
+/// webhooks el botón «Run workflow» de GitHub no llega a lcr: `lcr run --event
+/// workflow_dispatch` es la forma de lanzarlo, y tiene que rechazar lo mismo que GitHub.
+fn dispatch_inputs(
+    workflow: &Workflow,
+    event: &str,
+    specs: &[String],
+) -> Result<DispatchInputs, String> {
+    let given = parse_inputs(specs)?;
+    if event != lcr_workflow::dispatch::DISPATCH_EVENT {
+        if given.is_empty() {
+            return Ok(DispatchInputs::default());
+        }
+        return Err(format!(
+            "--input only applies to --event workflow_dispatch (the event is `{event}`)"
+        ));
+    }
+    resolve_dispatch_inputs(&workflow.on, &given).map_err(|error| error.to_string())
+}
+
 /// `--input NAME=VALUE` de `workflow_dispatch`.
 fn parse_inputs(specs: &[String]) -> Result<IndexMap<String, String>, String> {
     specs
@@ -733,7 +753,7 @@ fn run_info(
     args: &RunArgs,
     workspace: &Path,
     checkout: Option<&Checkout>,
-    inputs: &IndexMap<String, String>,
+    inputs: &DispatchInputs,
 ) -> RunInfo {
     let git_ref = args
         .git_ref
@@ -774,7 +794,7 @@ fn run_info(
             event["head_commit"] = json!({ "id": sha });
         }
         "workflow_dispatch" => {
-            event["inputs"] = json!(inputs);
+            event["inputs"] = json!(inputs.event);
         }
         _ => {}
     }
@@ -804,7 +824,7 @@ fn run_info(
 
 /// Los contextos que se conocen antes de empezar (`github`, `inputs`, `vars`): con ellos el
 /// planificador evalúa el `if:` de cada job y expande su matriz.
-fn base_contexts(run: &RunInfo, inputs: &IndexMap<String, String>) -> Contexts {
+fn base_contexts(run: &RunInfo, inputs: &DispatchInputs) -> Contexts {
     let mut contexts = Contexts::new();
     contexts.insert(
         "github",
@@ -820,7 +840,7 @@ fn base_contexts(run: &RunInfo, inputs: &IndexMap<String, String>) -> Contexts {
             "event": run.event,
         })),
     );
-    contexts.insert("inputs", ExprValue::from(json!(inputs)));
+    contexts.insert("inputs", ExprValue::from(json!(inputs.context)));
     contexts.insert("vars", ExprValue::Object(IndexMap::new()));
     contexts
 }
@@ -951,4 +971,60 @@ fn passed_strict(result: &JobResult) -> bool {
         result.conclusion,
         JobConclusion::Success | JobConclusion::Skipped
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workflow(yaml: &str) -> Workflow {
+        lcr_workflow::parse_workflow(yaml).expect("the test workflow parses")
+    }
+
+    const DISPATCHABLE: &str = "\
+on:
+  workflow_dispatch:
+    inputs:
+      debug:
+        type: boolean
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo
+";
+
+    #[test]
+    fn dispatch_inputs_reach_both_views() {
+        let inputs = dispatch_inputs(
+            &workflow(DISPATCHABLE),
+            "workflow_dispatch",
+            &["debug=true".to_owned()],
+        )
+        .expect("valid inputs");
+        assert_eq!(inputs.context["debug"], json!(true));
+        assert_eq!(inputs.event["debug"], "true");
+    }
+
+    #[test]
+    fn inputs_outside_a_dispatch_are_refused() {
+        let error = dispatch_inputs(&workflow(DISPATCHABLE), "push", &["debug=true".to_owned()])
+            .expect_err("--input with push");
+        assert!(error.contains("workflow_dispatch"), "{error}");
+        assert_eq!(
+            dispatch_inputs(&workflow(DISPATCHABLE), "push", &[]).expect("no inputs"),
+            DispatchInputs::default()
+        );
+    }
+
+    #[test]
+    fn a_dispatch_of_a_workflow_without_the_trigger_is_refused() {
+        let error = dispatch_inputs(
+            &workflow("on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - run: a\n"),
+            "workflow_dispatch",
+            &[],
+        )
+        .expect_err("no workflow_dispatch trigger");
+        assert!(error.starts_with("on: "), "{error}");
+    }
 }
