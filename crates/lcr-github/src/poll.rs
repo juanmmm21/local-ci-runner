@@ -157,12 +157,16 @@ impl RepoPoller {
         };
         let base = format!("/repos/{}/{}", self.owner, self.repo);
         let repo: RepoBody = fetcher.json(&base).await?;
-        let heads: Vec<RefBody> = fetcher
-            .all_pages(&format!("{base}/git/matching-refs/heads"))
-            .await?;
-        let tags: Vec<RefBody> = fetcher
-            .all_pages(&format!("{base}/git/matching-refs/tags"))
-            .await?;
+        let heads: Vec<RefBody> = empty_if_no_git(
+            fetcher
+                .all_pages(&format!("{base}/git/matching-refs/heads"))
+                .await,
+        )?;
+        let tags: Vec<RefBody> = empty_if_no_git(
+            fetcher
+                .all_pages(&format!("{base}/git/matching-refs/tags"))
+                .await,
+        )?;
         let pulls: Vec<PullBody> = fetcher
             .all_pages(&format!("{base}/pulls?state=open&per_page=100"))
             .await?;
@@ -205,6 +209,15 @@ impl RepoPoller {
         self.pages = fetcher.pages;
         self.snapshot = Some(saved);
         Ok(report)
+    }
+}
+
+/// Un repo recién creado sin ningún commit contesta 409 («Git Repository is empty») a las
+/// refs: para el sondeo es un repo sin ramas ni tags, no un error.
+fn empty_if_no_git<T>(result: Result<Vec<T>, GithubError>) -> Result<Vec<T>, GithubError> {
+    match result {
+        Err(GithubError::Api { status: 409, .. }) => Ok(Vec::new()),
+        other => other,
     }
 }
 

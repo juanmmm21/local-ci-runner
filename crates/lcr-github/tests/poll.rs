@@ -23,6 +23,8 @@ const PAGE_SIZE: usize = 2;
 
 #[derive(Default)]
 struct Repo {
+    /// Sin ningún commit: GitHub da 409 a las refs.
+    empty: bool,
     heads: BTreeMap<String, String>,
     tags: BTreeMap<String, String>,
     /// número → (rama, sha, repo de la cabeza)
@@ -102,11 +104,25 @@ async fn repo_info(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Respons
 }
 
 async fn heads(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+    if fake.repo.lock().unwrap().empty {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"message": "Git Repository is empty."})),
+        )
+            .into_response();
+    }
     let body = refs(&fake.repo.lock().unwrap().heads, "refs/heads/");
     respond(&fake, &headers, body, None)
 }
 
 async fn tags(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+    if fake.repo.lock().unwrap().empty {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"message": "Git Repository is empty."})),
+        )
+            .into_response();
+    }
     let body = refs(&fake.repo.lock().unwrap().tags, "refs/tags/");
     respond(&fake, &headers, body, None)
 }
@@ -366,5 +382,26 @@ async fn a_failed_poll_keeps_the_previous_state() {
     // Sin la comparación, el push sigue saliendo, con ficheros desconocidos.
     let report = poller.poll(&AccessToken::new(TOKEN)).await.unwrap();
     assert_eq!(report.events.len(), 1);
+    assert_eq!(report.events[0].changed_files, None);
+}
+
+#[tokio::test]
+async fn an_empty_repository_has_no_refs_until_its_first_push() {
+    let (url, fake) = start_fake().await;
+    fake.repo.lock().unwrap().empty = true;
+    let mut poller = poller(&url);
+    let token = AccessToken::new(TOKEN);
+    let first = poller.poll(&token).await.unwrap();
+    assert!(first.baseline);
+    assert!(poller.snapshot().unwrap().branches.is_empty());
+
+    {
+        let mut repo = fake.repo.lock().unwrap();
+        repo.empty = false;
+        repo.heads.insert("main".into(), "m1".into());
+    }
+    let report = poller.poll(&token).await.unwrap();
+    assert_eq!(report.events.len(), 1);
+    // La primera rama de un repo es la de por defecto: no hay con qué compararla.
     assert_eq!(report.events[0].changed_files, None);
 }
