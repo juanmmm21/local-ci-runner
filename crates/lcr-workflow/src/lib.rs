@@ -4,6 +4,7 @@
 //! expresiones, expande matrices y ordena los jobs.
 
 pub mod action;
+pub mod dispatch;
 mod error;
 pub mod expr;
 pub mod filter;
@@ -19,6 +20,7 @@ pub use action::{
     ACTION_MANIFEST_NAMES, ActionInput, ActionManifest, ActionOutput, ActionRuns, CompositeAction,
     DockerAction, DockerImage, NodeAction, parse_action,
 };
+pub use dispatch::{DispatchInputs, resolve_dispatch_inputs};
 pub use error::WorkflowError;
 pub use model::*;
 pub use parse::{parse_action_ref, parse_workflow};
