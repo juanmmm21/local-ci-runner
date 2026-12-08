@@ -24,4 +24,4 @@ pub use dispatch::{DispatchInputs, resolve_dispatch_inputs};
 pub use error::WorkflowError;
 pub use model::*;
 pub use parse::{parse_action_ref, parse_workflow};
-pub use trigger::{SkipReason, TriggerDecision, TriggerEvent};
+pub use trigger::{SkipReason, TriggerDecision, TriggerEvent, skip_instruction};

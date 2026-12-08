@@ -14,6 +14,42 @@ pub const MAX_FILTERED_FILES: usize = 300;
 /// Tipos de `pull_request` y `pull_request_target` cuando el workflow no pone `types`.
 pub const DEFAULT_PULL_REQUEST_TYPES: &[&str] = &["opened", "synchronize", "reopened"];
 
+/// Frases que, en el mensaje del commit, hacen que GitHub no lance los workflows de `push` ni de
+/// `pull_request` (en este último, las del commit de la punta de la rama).
+pub const SKIP_CI_PHRASES: &[&str] = &[
+    "[skip ci]",
+    "[ci skip]",
+    "[no ci]",
+    "[skip actions]",
+    "[actions skip]",
+];
+
+/// La instrucción de saltarse la CI que lleva un mensaje de commit, si lleva alguna: una de
+/// [`SKIP_CI_PHRASES`] en cualquier sitio, o el trailer `skip-checks: true` en el último
+/// párrafo. GitHub no distingue mayúsculas en ninguna de las dos.
+pub fn skip_instruction(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    if let Some(phrase) = SKIP_CI_PHRASES
+        .iter()
+        .find(|phrase| lower.contains(*phrase))
+    {
+        return Some((*phrase).to_owned());
+    }
+    let trimmed = lower.trim_end();
+    let last_paragraph = trimmed
+        .rsplit_once("\n\n")
+        .map_or(trimmed, |(_, paragraph)| paragraph);
+    // Sin cuerpo no hay trailers: un asunto que diga «skip-checks: true» no cuenta.
+    if last_paragraph.len() == trimmed.len() {
+        return None;
+    }
+    last_paragraph
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(key, value)| key.trim() == "skip-checks" && value.trim() == "true")
+        .then(|| "skip-checks: true".to_owned())
+}
+
 /// Lo que se sabe del evento para decidir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerEvent<'a> {
@@ -268,6 +304,29 @@ mod tests {
 
     use super::*;
     use crate::parse_workflow;
+
+    #[test]
+    fn skip_ci_phrases_and_the_skip_checks_trailer_are_found() {
+        assert_eq!(
+            skip_instruction("docs(readme): typo [skip ci]").as_deref(),
+            Some("[skip ci]")
+        );
+        assert_eq!(
+            skip_instruction("chore: bump\n\nreason [Actions Skip] here").as_deref(),
+            Some("[actions skip]")
+        );
+        assert_eq!(
+            skip_instruction("feat: x\n\nbody\n\nSigned-off-by: a\nskip-checks: true\n").as_deref(),
+            Some("skip-checks: true")
+        );
+        assert_eq!(skip_instruction("skip-checks: true"), None);
+        assert_eq!(
+            skip_instruction("feat: x\n\nskip-checks: true\n\nmore text"),
+            None
+        );
+        assert_eq!(skip_instruction("fix: skip ci when asked"), None);
+        assert_eq!(skip_instruction("feat: x\n\nskip-checks: false"), None);
+    }
 
     fn triggers(on: &str) -> Triggers {
         let yaml = format!(
