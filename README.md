@@ -108,12 +108,14 @@ local-ci-runner/
 │   │   ├── src/permissions.rs    a job's `permissions:` block → app permissions, trimmed to the installation (pure)
 │   │   ├── src/checks.rs         check runs: queued, in progress, completed with the log tail and annotations
 │   │   ├── src/snapshot.rs       branches, tags and open pull requests, and the events between two snapshots (pure)
-│   │   └── src/poll.rs           conditional requests with ETags, pagination and changed files
+│   │   ├── src/fetch.rs          conditional GETs with ETags and pagination
+│   │   ├── src/poll.rs           repository polling and the files each event changed
+│   │   └── src/reruns.rs         re-runs asked for on GitHub, seen through the app's check suite
 │   └── lcr-cli/                  the `lcr` binary
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
 │       ├── src/history.rs        saves each `lcr run` in the history database
 │       ├── src/checks.rs         `lcr run --checks`: each job's log and result as its check run
-│       ├── src/github.rs         `lcr github check`: the app's key, permissions, installations and a poll of each repository
+│       ├── src/github.rs         `lcr github check` and `lcr github reruns`
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
 │       └── src/run.rs            `lcr run`: drives the scheduler, runs jobs concurrently, live log, Ctrl+C
 ├── docs/decisions/               architecture decision records
@@ -247,7 +249,14 @@ $ lcr run .github/workflows/ci.yml --job build
   ✓ success in 8.5s
 ```
 
-Each job works on its own copy of the checkout: a `git clone` of the current commit on the same branch (hard links when the cache directory shares a filesystem with the repository), plus every uncommitted change, staged or not, and every new file git does not ignore. Steps see the same tree a push would give them on GitHub, `.git` included, without `target/` or `node_modules/` leaking in, and nothing they do touches your working tree. `--bind` mounts the directory itself instead, which also works outside a git repository. The repository name, commit and branch come from the checkout and its `origin` remote; `--ref`, `--event` and `--input NAME=VALUE` (for `workflow_dispatch`) override them.
+Each job works on its own copy of the checkout: a `git clone` of the current commit on the same branch (hard links when the cache directory shares a filesystem with the repository), plus every uncommitted change, staged or not, and every new file git does not ignore. Steps see the same tree a push would give them on GitHub, `.git` included, without `target/` or `node_modules/` leaking in, and nothing they do touches your working tree. `--bind` mounts the directory itself instead, which also works outside a git repository. The repository name, commit and branch come from the checkout and its `origin` remote; `--ref`, `--event` and `--input NAME=VALUE` override them.
+
+`--event workflow_dispatch` is how a manual run starts, and its inputs go through the same checks as GitHub's **Run workflow** form: the workflow must declare `workflow_dispatch`, undeclared inputs are rejected, required inputs need a value or a `default`, a `choice` must be one of its `options` (the first one if none is given) and a `boolean` must be `true` or `false`. In expressions, `inputs.*` keeps booleans and numbers typed, while `github.event.inputs.*` holds them as strings, as on GitHub:
+
+```console
+$ lcr run .github/workflows/deploy.yml --event workflow_dispatch --input target=qa
+on.workflow_dispatch.inputs.target: `qa` is not one of the options (staging, production)
+```
 
 Groups print as headings, annotations with their file and line, and `::debug::` lines only with `--debug`. Ctrl+C cancels the run the way GitHub's cancel button does: in every running job the current step is killed, `always()` and `cancelled()` steps still run and the container is removed; jobs that had not started are marked cancelled, except later jobs whose `if:` asks for `always()` or `cancelled()`, which still run. A second Ctrl+C quits at once, and the next `lcr run` removes anything left behind. The exit status is non-zero if any job did not succeed, unless the job has `continue-on-error`. With `--bind` every job shares the same directory, so they run one at a time.
 
@@ -300,6 +309,16 @@ $ lcr run .github/workflows/ci.yml --checks --app-id 1234567
 [lcr] reporting checks on https://github.com/you/your-repo/commit/eb43c13…
 ```
 
+The **Re-run** buttons of those checks work without webhooks. Pressing one leaves the check untouched but puts the app's check suite on that commit back in the queue, and `lcr` polls the suite of every commit it has reported on with ETags, so a commit with nothing new costs a free `304`. GitHub does not say which button was pressed, so every `lcr` check on the commit runs again. `lcr github reruns` shows what is waiting, by default on the `HEAD` of the current checkout:
+
+```console
+$ lcr github reruns --app-id 1234567
+Re-run asked for on you/your-repo@eb43c1376f8a7c54d37967f953ade150a9ab1993 (main), check suite 130032037547:
+  rust (was success): lcr run 1796745420, job 0
+```
+
+GitHub's **Run workflow** button is not supported: it creates a GitHub Actions run, which either runs on GitHub's own runners or, with Actions turned off, does not exist, and the run that can be polled does not carry its inputs. Start manual runs with `lcr run --event workflow_dispatch` instead; with `--checks`, their results show up on GitHub all the same.
+
 `--app-id` and `--key` (`--app-key` in `lcr run`) can also come from `LCR_GITHUB_APP_ID` and `LCR_GITHUB_APP_KEY`; the key defaults to `~/.config/lcr/github-app.private-key.pem`, and `lcr` warns if other users can read it. Without `--repo`, every installed repository is polled. A repository with no commits yet is simply seen as having no branches.
 
 ## Programmatic use
@@ -333,6 +352,11 @@ assert!(evaluate_condition(Some("github.event_name == 'push'"), &env)?);
 let files = vec!["README.md".to_owned()];
 let event = lcr_workflow::TriggerEvent::push("refs/heads/main", Some(&files));
 println!("{:?}", workflow.on.decide(&event)?);
+
+// The inputs of a manual run, checked and typed as GitHub does.
+let given = indexmap::IndexMap::from([("debug".to_owned(), "true".to_owned())]);
+let inputs = lcr_workflow::resolve_dispatch_inputs(&workflow.on, &given)?;
+println!("{:?}", inputs.context);
 ```
 
 ## Development
