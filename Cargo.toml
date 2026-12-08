@@ -15,12 +15,13 @@ lcr-workflow = { path = "crates/lcr-workflow" }
 lcr-exec = { path = "crates/lcr-exec" }
 lcr-results = { path = "crates/lcr-results" }
 lcr-queue = { path = "crates/lcr-queue" }
+lcr-github = { path = "crates/lcr-github" }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 indexmap = { version = "2", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 bollard = "0.22"
 futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["rt", "macros"] }

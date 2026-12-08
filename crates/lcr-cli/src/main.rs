@@ -1,4 +1,5 @@
 mod checkout;
+mod github;
 mod history;
 mod run;
 mod size;
@@ -98,6 +99,31 @@ enum Command {
         #[arg(long, value_name = "SIZE", default_value = "20G", value_parser = size::parse_size)]
         actions_cache_max: u64,
     },
+    /// Talk to GitHub as the GitHub App.
+    Github {
+        #[command(subcommand)]
+        command: GithubCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GithubCommand {
+    /// Check the app end to end: its key, permissions, installations, and a poll of each
+    /// installed repository.
+    Check {
+        /// The App ID shown on the app's settings page.
+        #[arg(long, env = "LCR_GITHUB_APP_ID")]
+        app_id: String,
+        /// The app's private key (default: `~/.config/lcr/github-app.private-key.pem`).
+        #[arg(long, env = "LCR_GITHUB_APP_KEY", value_name = "PATH")]
+        key: Option<PathBuf>,
+        /// GitHub API URL, for GitHub Enterprise.
+        #[arg(long, value_name = "URL")]
+        api_url: Option<String>,
+        /// Only poll these repositories (`owner/name`, repeatable).
+        #[arg(long = "repo", value_name = "OWNER/NAME")]
+        repos: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -149,6 +175,20 @@ fn main() -> ExitCode {
                     },
                 },
             )
+        }),
+        Command::Github {
+            command:
+                GithubCommand::Check {
+                    app_id,
+                    key,
+                    api_url,
+                    repos,
+                },
+        } => github::check(&github::CheckArgs {
+            app_id,
+            key: key.unwrap_or_else(github::default_key_path),
+            api_url,
+            repos,
         }),
     };
     match result {

@@ -1296,6 +1296,7 @@ dependencies = [
  "futures-util",
  "indexmap",
  "lcr-exec",
+ "lcr-github",
  "lcr-queue",
  "lcr-results",
  "lcr-workflow",
