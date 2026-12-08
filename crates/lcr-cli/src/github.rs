@@ -164,7 +164,7 @@ async fn reruns_async(args: &RerunsArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn read_key(path: &Path) -> Result<Vec<u8>, String> {
+pub fn read_key(path: &Path) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

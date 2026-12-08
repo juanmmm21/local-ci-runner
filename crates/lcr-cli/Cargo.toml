@@ -19,7 +19,9 @@ lcr-results.workspace = true
 lcr-queue.workspace = true
 lcr-github.workspace = true
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 indexmap.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "sync", "time"] }

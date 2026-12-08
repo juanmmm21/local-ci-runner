@@ -30,6 +30,7 @@ reqwest = "0.13"
 flate2 = "1"
 sha2 = "0.10"
 globset = "0.4"
+toml = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
