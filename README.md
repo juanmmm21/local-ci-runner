@@ -98,6 +98,7 @@ local-ci-runner/
 │   │   ├── src/scheduler.rs      which jobs start, wait, are skipped or cancelled: needs, if, fail-fast, limits
 │   │   ├── src/groups.rs         concurrency groups shared between runs: who runs, who waits, who is replaced
 │   │   ├── src/schema.rs         versioned migrations
+│   │   ├── src/snapshots.rs      each repository's poll snapshot, kept across restarts
 │   │   ├── src/store.rs          runs and jobs with their state transitions, recovery after a crash
 │   │   ├── src/recorder.rs       live recording of steps and log lines from the job loop
 │   │   └── src/model.rs          ids, statuses and GitHub's rule for a run's conclusion
@@ -110,15 +111,18 @@ local-ci-runner/
 │   │   ├── src/snapshot.rs       branches, tags and open pull requests, and the events between two snapshots (pure)
 │   │   ├── src/fetch.rs          conditional GETs with ETags and pagination
 │   │   ├── src/poll.rs           repository polling and the files each event changed
+│   │   ├── src/contents.rs       a commit's workflows, message and pull request merge commit, read without a checkout
 │   │   └── src/reruns.rs         re-runs asked for on GitHub, seen through the app's check suite
 │   └── lcr-cli/                  the `lcr` binary
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
 │       ├── src/history.rs        saves each `lcr run` in the history database
 │       ├── src/checks.rs         `lcr run --checks`: each job's log and result as its check run
 │       ├── src/github.rs         `lcr github check` and `lcr github reruns`
+│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling and which workflows each change runs
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
 │       └── src/run.rs            `lcr run`: drives the scheduler, runs jobs concurrently, live log, Ctrl+C
 ├── docs/decisions/               architecture decision records
+├── examples/daemon.toml          every daemon setting, kept valid by a test
 └── tests/fixtures/               real workflows and action manifests from public repositories
 ```
 
@@ -320,6 +324,35 @@ Re-run asked for on you/your-repo@eb43c1376f8a7c54d37967f953ade150a9ab1993 (main
 GitHub's **Run workflow** button is not supported: it creates a GitHub Actions run, which either runs on GitHub's own runners or, with Actions turned off, does not exist, and the run that can be polled does not carry its inputs. Start manual runs with `lcr run --event workflow_dispatch` instead; with `--checks`, their results show up on GitHub all the same.
 
 `--app-id` and `--key` (`--app-key` in `lcr run`) can also come from `LCR_GITHUB_APP_ID` and `LCR_GITHUB_APP_KEY`; the key defaults to `~/.config/lcr/github-app.private-key.pem`, and `lcr` warns if other users can read it. Without `--repo`, every installed repository is polled. A repository with no commits yet is simply seen as having no branches.
+
+### Watch repositories
+
+`lcr daemon` watches the repositories listed in `~/.config/lcr/daemon.toml` (see [`examples/daemon.toml`](examples/daemon.toml) for every setting) and decides, for each push and pull request, which workflows GitHub would run. It reads those workflows from GitHub at the commit of the event, so no local checkout is needed: the pushed commit for a push and the test merge commit for a pull request, exactly as GitHub does. Commits whose message says `[skip ci]` (or `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, or a `skip-checks: true` trailer) run nothing, and pull requests with conflicts run nothing either.
+
+```toml
+app-id = 1234567
+
+[[repo]]
+name = "you/your-repo"
+
+[[repo]]
+name = "you/another-repo"
+workflows = ["ci.yml"]   # only these files of .github/workflows
+```
+
+The first look at a repository only takes a snapshot of its branches, tags and pull requests, which is kept in the state database so that what is pushed while the daemon is stopped is still seen. With `--dry-run` it says what it would run without running anything; `--once` polls every repository once and exits:
+
+```console
+$ lcr daemon --dry-run --once
+lcr daemon (dry run): watching 2 repositories every 60 s; nothing is run
+as many jobs at once as fit in half the CPU cores; dependency caches up to 20.0 GiB; actions/cache up to 20.0 GiB; ubuntu-latest on lcr-local/ubuntu:24.04-bc6790cbc018
+you/your-repo: push to refs/heads/main (75c58c4)
+  would run  .github/workflows/ci.yml — CI (1 job)
+you/another-repo: push to refs/heads/main (00c8a70)
+  nothing to run: the commit message says `[skip ci]`, so GitHub does not run its workflows either
+```
+
+A dry run never marks a change as handled, so the same changes are still there for a later run. Configuration mistakes name the field, such as `repo[1].workflows[0]`, and unknown keys are errors rather than silently ignored.
 
 ## Programmatic use
 
