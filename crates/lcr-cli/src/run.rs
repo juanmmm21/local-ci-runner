@@ -58,11 +58,11 @@ pub enum HistoryTarget {
     Path(PathBuf),
 }
 
-/// Cada job se queda por defecto con 2 CPU (ADR 0002): la mitad de los núcleos da para correr
-/// varios sin ahogar el PC, y con 4 a la vez ya son 32 GiB de memoria como tope.
+/// Cada job tiene 4 CPU, como el runner de GitHub: de serie van a la vez los que caben en la mitad
+/// de los núcleos (2 en un PC de 16), así el PC sigue siendo de uso diario.
 pub fn default_max_jobs() -> usize {
     std::thread::available_parallelism()
-        .map(|cores| (cores.get() / 2).clamp(1, 4))
+        .map(|cores| (cores.get() / 8).clamp(1, 4))
         .unwrap_or(1)
 }
 
@@ -368,8 +368,14 @@ async fn run_unit(
         }
     };
     printer.line(&format!("  image {image}"));
+    if lcr_exec::image::builtin_dockerfile(&image).is_some()
+        && !shared.engine.has_image(&image).await.unwrap_or(true)
+    {
+        printer.line("  building the lcr image from its recipe (first time only, a few minutes)");
+    }
     match shared.engine.ensure_image(&image).await {
         Ok(ImageStatus::Pulled) => printer.line(&format!("  pulled {image}")),
+        Ok(ImageStatus::Built) => printer.line(&format!("  built {image}")),
         Ok(ImageStatus::Present) => {}
         Err(error) => {
             let error = format!("{}: {error}", unit.name);

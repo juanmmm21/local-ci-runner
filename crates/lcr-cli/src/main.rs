@@ -75,7 +75,8 @@ enum Command {
         /// Show `::debug::` messages.
         #[arg(long)]
         debug: bool,
-        /// Most jobs running at once (default: half the CPU cores, between 1 and 4).
+        /// Most jobs running at once (default: as many 4-CPU jobs as fit in half the CPU cores,
+        /// between 1 and 4).
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
         max_jobs: Option<u16>,
         /// `workflow_dispatch` input (repeatable).

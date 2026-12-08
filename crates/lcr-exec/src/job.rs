@@ -238,6 +238,7 @@ pub async fn run_job(
                     (DockerStepImage::Registry(_), ImageStatus::Pulled) => "pulled image",
                     (DockerStepImage::Build { .. }, ImageStatus::Present) => "using built image",
                     (DockerStepImage::Build { .. }, ImageStatus::Pulled) => "built image",
+                    (_, ImageStatus::Built) => "built image",
                 };
                 let entry =
                     LogEntry::Runner(format!("{done} `{}` for `{written}`", image.reference()));

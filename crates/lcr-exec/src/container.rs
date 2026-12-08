@@ -97,8 +97,10 @@ impl ExecError {
     }
 }
 
-/// Recursos máximos de un job. Por defecto, la mitad de un runner Linux público de GitHub (4 núcleos
-/// y 16 GB): el PC sigue siendo de uso diario mientras corren los jobs.
+/// Recursos máximos de un job. Por defecto, las 4 CPU de un runner Linux público de GitHub y la
+/// mitad de su memoria (16 GB): con menos CPU, herramientas que se fían del número de núcleos
+/// (Playwright, Jest) agotaban sus tiempos donde en GitHub pasan. Que el PC siga siendo de uso
+/// diario lo controla cuántos jobs van a la vez, no lo que tiene cada uno.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     /// Milésimas de CPU (`2000` son dos núcleos).
@@ -111,7 +113,7 @@ pub struct ResourceLimits {
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
-            cpu_millis: 2_000,
+            cpu_millis: 4_000,
             memory_bytes: 8 * 1024 * 1024 * 1024,
             pids: 4_096,
         }
@@ -415,17 +417,41 @@ fn process_alive(pid: u32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }
 
-/// Si hizo falta descargar la imagen.
+/// Núcleos para el job número `slot` (`"4,5"`), tantos como CPU enteras le da su límite y por
+/// turnos para que jobs a la vez no se pisen. Con solo `nano_cpus` el job veía todos los núcleos
+/// del PC y `nproc`, `make -j` o `cargo` lanzaban un proceso por núcleo. El runner de GitHub ve
+/// las CPU que tiene de verdad. (Node cuenta los núcleos con `os.cpus()`, que no mira esto: por
+/// eso el límite de CPU es el de GitHub.)
+/// `None` si el job puede usar todo el PC de todas formas.
+pub fn cpu_set(slot: usize, cpu_millis: u32, host_cpus: usize) -> Option<String> {
+    let cores = usize::try_from(cpu_millis.div_ceil(1000))
+        .unwrap_or(usize::MAX)
+        .max(1);
+    if host_cpus == 0 || cores >= host_cpus {
+        return None;
+    }
+    let first = slot.wrapping_mul(cores) % host_cpus;
+    let list: Vec<String> = (0..cores)
+        .map(|offset| ((first + offset) % host_cpus).to_string())
+        .collect();
+    Some(list.join(","))
+}
+
+/// Si hizo falta descargar o construir la imagen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageStatus {
     Present,
     Pulled,
+    /// Una imagen de lcr ([`crate::image::builtin_dockerfile`]), construida por primera vez.
+    Built,
 }
 
 /// Conexión con el demonio de Docker.
 #[derive(Debug, Clone)]
 pub struct Engine {
     docker: Docker,
+    /// Contador de jobs arrancados, para repartirles núcleos ([`cpu_set`]).
+    started_jobs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Engine {
@@ -433,7 +459,10 @@ impl Engine {
     pub async fn connect() -> Result<Self, ExecError> {
         let docker = Docker::connect_with_defaults().map_err(ExecError::Connect)?;
         docker.ping().await.map_err(ExecError::Connect)?;
-        Ok(Self { docker })
+        Ok(Self {
+            docker,
+            started_jobs: Default::default(),
+        })
     }
 
     /// IPv4 de la pasarela de la red `bridge` (la de `docker0`), donde está el PC visto desde los
@@ -482,6 +511,10 @@ impl Engine {
                 status_code: 404, ..
             }) => {}
             Err(error) => return Err(ExecError::docker(format!("inspect image `{image}`"), error)),
+        }
+        if let Some(dockerfile) = crate::image::builtin_dockerfile(image) {
+            self.build_from_dockerfile(dockerfile, image).await?;
+            return Ok(ImageStatus::Built);
         }
         let options = CreateImageOptionsBuilder::default()
             .from_image(image)
@@ -661,7 +694,7 @@ impl Engine {
         context: &Path,
         dockerfile: &str,
         tag: &str,
-        mut on_line: impl FnMut(OutputLine),
+        on_line: impl FnMut(OutputLine),
     ) -> Result<(), ExecError> {
         let build_error = |message: String| ExecError::Build {
             image: tag.to_owned(),
@@ -677,6 +710,41 @@ impl Engine {
         .await
         .map_err(|error| build_error(error.to_string()))?
         .map_err(|error| build_error(format!("cannot read `{}`: {error}", context.display())))?;
+        self.build_archive(archive, dockerfile, tag, on_line).await
+    }
+
+    /// Construye `tag` con un contexto que solo tiene el `Dockerfile` dado. La salida del
+    /// constructor no se enseña: si falla, el error lleva el mensaje de Docker.
+    async fn build_from_dockerfile(&self, dockerfile: &str, tag: &str) -> Result<(), ExecError> {
+        let build_error = |message: String| ExecError::Build {
+            image: tag.to_owned(),
+            message,
+        };
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(dockerfile.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "Dockerfile", dockerfile.as_bytes())
+            .map_err(|error| build_error(error.to_string()))?;
+        let archive = builder
+            .into_inner()
+            .map_err(|error| build_error(error.to_string()))?;
+        self.build_archive(archive, "Dockerfile", tag, |_| {}).await
+    }
+
+    async fn build_archive(
+        &self,
+        archive: Vec<u8>,
+        dockerfile: &str,
+        tag: &str,
+        mut on_line: impl FnMut(OutputLine),
+    ) -> Result<(), ExecError> {
+        let build_error = |message: String| ExecError::Build {
+            image: tag.to_owned(),
+            message,
+        };
         let labels = HashMap::from([(MANAGED_LABEL, "true")]);
         let options = BuildImageOptionsBuilder::default()
             .dockerfile(dockerfile)
@@ -714,7 +782,15 @@ impl Engine {
     pub async fn start(&self, spec: &ContainerSpec) -> Result<JobContainer, ExecError> {
         let workspace = checked_workspace(&spec.workspace)?;
         let mounts = checked_mounts(&spec.read_only_mounts)?;
-        let body = spec.create_body(&workspace, &mounts, std::process::id())?;
+        let mut body = spec.create_body(&workspace, &mounts, std::process::id())?;
+        let host_cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let slot = self
+            .started_jobs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cpuset = cpu_set(slot, spec.limits.cpu_millis, host_cpus);
+        if let Some(host_config) = body.host_config.as_mut() {
+            host_config.cpuset_cpus = cpuset.clone();
+        }
         let name = container_name(&spec.job);
         let options = CreateContainerOptionsBuilder::default().name(&name).build();
         let created = self
@@ -730,6 +806,7 @@ impl Engine {
             name,
             removed: false,
             limits: spec.limits,
+            cpuset,
             job: spec.job.clone(),
             built_images: Default::default(),
         };
@@ -871,6 +948,8 @@ pub struct JobContainer {
     removed: bool,
     /// Los mismos límites valen para los contenedores de las acciones de Docker del job.
     limits: ResourceLimits,
+    /// Núcleos del job ([`cpu_set`]); las acciones de Docker comparten los mismos.
+    cpuset: Option<String>,
     job: String,
     /// Imágenes de acciones locales ya construidas en este job: el `post` de una acción usa la
     /// imagen de su paso en vez de construirla otra vez.
@@ -935,6 +1014,7 @@ impl JobContainer {
     pub fn engine(&self) -> Engine {
         Engine {
             docker: self.docker.clone(),
+            started_jobs: Default::default(),
         }
     }
 }
@@ -1075,6 +1155,7 @@ impl JobContainer {
             name,
             removed: false,
             limits: self.limits,
+            cpuset: self.cpuset.clone(),
             job: self.job.clone(),
             built_images: Default::default(),
         };
@@ -1103,6 +1184,7 @@ impl JobContainer {
             privileged: Some(false),
             security_opt: Some(vec!["no-new-privileges".to_owned()]),
             nano_cpus: Some(i64::from(self.limits.cpu_millis) * 1_000_000),
+            cpuset_cpus: self.cpuset.clone(),
             memory: Some(memory),
             memory_swap: Some(memory),
             pids_limit: Some(i64::from(self.limits.pids)),
@@ -1463,7 +1545,9 @@ mod tests {
             .expect("valid body");
         let host = body.host_config.expect("host config");
         assert_eq!(host.privileged, Some(false));
-        assert_eq!(host.nano_cpus, Some(2_000_000_000));
+        assert_eq!(host.nano_cpus, Some(4_000_000_000));
+        // Los núcleos los reparte `Engine::start`, no el cuerpo.
+        assert_eq!(host.cpuset_cpus, None);
         assert_eq!(host.memory, Some(8 * 1024 * 1024 * 1024));
         assert_eq!(host.memory_swap, host.memory);
         assert_eq!(host.pids_limit, Some(4_096));
@@ -1744,5 +1828,21 @@ mod tests {
         assert!(is_orphan(&labels("20"), 10, |_| false));
         assert!(is_orphan(&labels("not-a-pid"), 10, |_| true));
         assert!(is_orphan(&HashMap::new(), 10, |_| true));
+    }
+
+    #[test]
+    fn jobs_get_their_own_cores_in_turns() {
+        assert_eq!(cpu_set(0, 2_000, 16).as_deref(), Some("0,1"));
+        assert_eq!(cpu_set(1, 2_000, 16).as_deref(), Some("2,3"));
+        assert_eq!(cpu_set(7, 2_000, 16).as_deref(), Some("14,15"));
+        assert_eq!(cpu_set(8, 2_000, 16).as_deref(), Some("0,1"));
+        // Medio núcleo sigue siendo un núcleo a la vista; 1,5 son dos.
+        assert_eq!(cpu_set(3, 500, 16).as_deref(), Some("3"));
+        assert_eq!(cpu_set(0, 1_500, 16).as_deref(), Some("0,1"));
+        // Da la vuelta sin salirse de los núcleos del PC.
+        assert_eq!(cpu_set(1, 3_000, 4).as_deref(), Some("3,0,1"));
+        // Si el límite cubre todo el PC, no se fija nada.
+        assert_eq!(cpu_set(0, 16_000, 16), None);
+        assert_eq!(cpu_set(0, 2_000, 2), None);
     }
 }

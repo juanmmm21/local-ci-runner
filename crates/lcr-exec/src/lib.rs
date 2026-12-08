@@ -26,7 +26,7 @@ pub use actions::{
 pub use container::{
     ACTIONS_DIR, ContainerSpec, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus,
     JobContainer, OutputLine, OutputStream, PruneReport, ReadOnlyMount, ResourceLimits,
-    WORKSPACE_DIR,
+    WORKSPACE_DIR, cpu_set,
 };
 pub use context::{
     ActionsRuntime, CheckoutSkip, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime,

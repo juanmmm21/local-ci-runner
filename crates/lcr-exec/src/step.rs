@@ -289,6 +289,10 @@ pub async fn run_step(
                 LogEntry::Runner(format!("pulled image `{}`", docker.image.reference())),
                 &mut log,
             ),
+            Ok(ImageStatus::Built) => push(
+                LogEntry::Runner(format!("built image `{}`", docker.image.reference())),
+                &mut log,
+            ),
             Ok(ImageStatus::Present) => {}
             Err(error) if error.is_image_error() => {
                 push(
