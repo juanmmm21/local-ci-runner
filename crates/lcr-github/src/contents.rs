@@ -1,6 +1,7 @@
 //! Los workflows de un commit, leídos con la API de contenidos. El demonio no tiene un checkout
 //! local del repo (ADR 0008): para saber qué workflows dispara un evento los pide a GitHub en el
-//! commit exacto del evento, que es de donde GitHub Actions los lee.
+//! commit exacto del evento, que es de donde GitHub Actions los lee. Y el mensaje del commit, que
+//! puede pedir que no se lance nada (`[skip ci]`).
 
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -55,7 +56,27 @@ struct PullBody {
     merge_commit_sha: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CommitBody {
+    message: String,
+}
+
 impl GithubApp {
+    /// El mensaje de un commit, para ver si pide saltarse la CI (`[skip ci]`).
+    pub async fn commit_message(
+        &self,
+        token: &AccessToken,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+    ) -> Result<String, GithubError> {
+        let endpoint = format!("/repos/{owner}/{repo}/git/commits/{}", encode_path(sha));
+        let request = self.request(Method::GET, &endpoint, token.expose());
+        let response = send(request, &endpoint).await?;
+        let body: CommitBody = read_json(response, &endpoint).await?;
+        Ok(body.message)
+    }
+
     /// Los workflows (`.yml`/`.yaml` de [`WORKFLOWS_DIR`]) del repo en `git_ref`, ordenados por
     /// ruta. Sin la carpeta, ninguno.
     pub async fn workflow_files(

@@ -97,11 +97,19 @@ async fn pull(
     }
 }
 
+async fn commit(Path((_owner, _repo, sha)): Path<(String, String, String)>) -> Response {
+    match sha.as_str() {
+        "c1" => axum::Json(json!({"sha": "c1", "message": "docs: typo [skip ci]"})).into_response(),
+        _ => not_found(),
+    }
+}
+
 async fn start_fake() -> (GithubApp, Arc<Fake>) {
     let fake = Arc::new(Fake::default());
     let router = Router::new()
         .route("/repos/{owner}/{repo}/contents/{*path}", get(contents))
         .route("/repos/{owner}/{repo}/pulls/{number}", get(pull))
+        .route("/repos/{owner}/{repo}/git/commits/{sha}", get(commit))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -193,4 +201,21 @@ async fn the_merge_commit_is_used_only_when_github_says_it_is_mergeable() {
     assert_eq!(merge(2).await.unwrap(), MergeCommit::Conflicts);
     assert_eq!(merge(3).await.unwrap(), MergeCommit::NotReady);
     assert!(merge(4).await.is_err());
+}
+
+#[tokio::test]
+async fn the_commit_message_is_read() {
+    let (app, _fake) = start_fake().await;
+    let token = AccessToken::new(TOKEN);
+    assert_eq!(
+        app.commit_message(&token, "juanmmm21", "demo", "c1")
+            .await
+            .unwrap(),
+        "docs: typo [skip ci]"
+    );
+    assert!(
+        app.commit_message(&token, "juanmmm21", "demo", "zz")
+            .await
+            .is_err()
+    );
 }
