@@ -109,6 +109,7 @@ local-ci-runner/
 │   └── lcr-cli/                  the `lcr` binary
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
 │       ├── src/history.rs        saves each `lcr run` in the history database
+│       ├── src/github.rs         `lcr github check`: the app's key, permissions, installations and a poll of each repository
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
 │       └── src/run.rs            `lcr run`: drives the scheduler, runs jobs concurrently, live log, Ctrl+C
 ├── docs/decisions/               architecture decision records
@@ -256,6 +257,40 @@ removed 2 actions/cache entries, 290.8 MiB freed; 249.6 MiB left (limit 300.0 Mi
 
 `--dep-cache-max SIZE` and `--actions-cache-max SIZE` set the limits (binary units: `20G`, `512M`; 20 GiB each by default), and `--no-dep-cache` runs a job from a clean slate to check that it passes the way it would on GitHub.
 
+### Connect a GitHub App
+
+Reporting results as check runs and watching repositories both go through a GitHub App you create once for your own account; `lcr` never needs your personal token.
+
+1. Open **Settings → Developer settings → GitHub Apps → New GitHub App** (`https://github.com/settings/apps/new`).
+2. Give it a name that is unique on GitHub (it is the name your checks will show) and any homepage URL, such as the repository's.
+3. Uncheck **Webhook → Active**: `lcr` polls GitHub, so nothing has to reach your machine.
+4. Under **Repository permissions** set **Checks** to *Read and write*, and **Contents**, **Actions** and **Pull requests** to *Read-only* (**Metadata** is read-only on its own). Without *Pull requests*, GitHub answers `403 Resource not accessible by integration` when `lcr` lists the pull requests of a private repository. Workflows whose `permissions:` ask for more (publishing releases, commenting on pull requests) only get it if the app has it too; anything missing is lowered and reported, never silently granted.
+5. Choose **Only on this account** and create the app. Note the **App ID** at the top of its page.
+6. Under **Private keys**, generate a key and keep the downloaded `.pem` out of any repository, readable only by you:
+
+   ```bash
+   install -D -m 600 ~/Downloads/<app-name>.*.private-key.pem ~/.config/lcr/github-app.private-key.pem
+   ```
+
+7. Open **Install App**, install it on your account and pick all repositories or the ones `lcr` should build.
+
+Then check everything end to end. `lcr github check` signs in as the app, compares its permissions with the ones above, lists every installation and its repositories, and polls each repository twice; the second poll should come back entirely as `304 Not Modified`, which costs no API quota:
+
+```console
+$ lcr github check --app-id 1234567 --repo you/your-repo
+App `lcr-you` (lcr-you), id 1234567
+  ok       checks: write
+  ok       contents: read
+  ok       metadata: read
+  ok       actions: read
+  ok       pull_requests: read
+Installed on `you` (installation 190498838), 89 repositories
+  you/your-repo: 1 branches, 0 tags, 0 open pull requests (default `main`); polling again: 4/4 answers not modified
+All good: 1 repositories polled.
+```
+
+`--app-id` and `--key` can also come from `LCR_GITHUB_APP_ID` and `LCR_GITHUB_APP_KEY`; the key defaults to `~/.config/lcr/github-app.private-key.pem`, and `lcr` warns if other users can read it. Without `--repo`, every installed repository is polled. A repository with no commits yet is simply seen as having no branches.
+
 ## Programmatic use
 
 `lcr-workflow` works as a library on its own:
@@ -297,7 +332,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The results service is tested over real HTTP on `127.0.0.1` as part of the normal suite: block and single-shot uploads, prefix restores, branch fallback, immutability and token revocation. GitHub App authentication is tested the same way against a fake GitHub API that verifies the JWT signature with the public key: installation lookup, token reuse and renewal at the five-minute mark, one renewal for many concurrent callers, job tokens limited to one repository with trimmed permissions, revocation, and GitHub's error messages passed through. Polling is tested against a fake API that answers `304` when the `ETag` matches and pages pull requests through `Link` headers: the baseline, an unchanged repository costing only `304`s, pushes, tags, synchronized and fork pull requests with their changed files run through a real workflow's filters, and a failed poll that loses nothing. The RSA key in `crates/lcr-github/tests/fixtures` was generated for those tests and is not used anywhere else. Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored`. A few also reach GitHub to download real actions (`actions/checkout`, `dtolnay/rust-toolchain`). They cover the job loop end to end too: conditions and `continue-on-error`, a step timeout that must leave no process alive, a job timeout and a cancellation that still run their cleanup steps, files created by steps that the host must be able to delete afterwards, local actions created by an earlier step, a missing remote action that must fail the job before anything runs, a JavaScript action with inputs, outputs, masks and a `post` that reads its saved state, the real `actions/checkout` running from its read-only mount, composite actions nested in each other with inputs, outputs, `failure()` cleanup and a timeout, a local composite whose `actions/checkout` is downloaded mid-job, the real `dtolnay/rust-toolchain` installing Rust, a local Docker action built from its `Dockerfile` with inputs, args, outputs, saved state and a `post-entrypoint`, `docker://` steps sharing the workspace, event and `HOME`, a Docker step that times out and must leave no container behind, an image that cannot be pulled failing the job setup, GitHub's own `actions/hello-world-docker-action`, and the real `actions/cache` saving a cache in one job, restoring it in the next and falling back to `restore-keys` when the lock file changes, with the runtime token masked. Package cache volumes are checked the same way: what one job leaves in `~/.npm` and `~/.cargo/registry` is there for the next job of the same repository, a job of another repository does not see it, and a binary installed in `~/.cargo/bin` does not carry over. Most use `alpine:3`, a few megabytes, which has no bash or node and so also exercises the `sh` fallback and the missing-Node report; the rest run on the real `catthehacker/ubuntu:act-24.04` image (about 570 MB on first pull).
+The results service is tested over real HTTP on `127.0.0.1` as part of the normal suite: block and single-shot uploads, prefix restores, branch fallback, immutability and token revocation. GitHub App authentication is tested the same way against a fake GitHub API that verifies the JWT signature with the public key: installation lookup, token reuse and renewal at the five-minute mark, one renewal for many concurrent callers, job tokens limited to one repository with trimmed permissions, revocation, and GitHub's error messages passed through. Listing the app, its installations and their repositories (paged by 100) is tested the same way. Polling is tested against a fake API that answers `304` when the `ETag` matches and pages pull requests through `Link` headers: the baseline, an empty repository that answers `409` until its first push, an unchanged repository costing only `304`s, pushes, tags, synchronized and fork pull requests with their changed files run through a real workflow's filters, and a failed poll that loses nothing. The RSA key in `crates/lcr-github/tests/fixtures` was generated for those tests and is not used anywhere else. Tests that need a Docker daemon are marked `#[ignore]`, so the commands above pass on any machine; run them on purpose with `cargo test -p lcr-exec -- --ignored`. A few also reach GitHub to download real actions (`actions/checkout`, `dtolnay/rust-toolchain`). They cover the job loop end to end too: conditions and `continue-on-error`, a step timeout that must leave no process alive, a job timeout and a cancellation that still run their cleanup steps, files created by steps that the host must be able to delete afterwards, local actions created by an earlier step, a missing remote action that must fail the job before anything runs, a JavaScript action with inputs, outputs, masks and a `post` that reads its saved state, the real `actions/checkout` running from its read-only mount, composite actions nested in each other with inputs, outputs, `failure()` cleanup and a timeout, a local composite whose `actions/checkout` is downloaded mid-job, the real `dtolnay/rust-toolchain` installing Rust, a local Docker action built from its `Dockerfile` with inputs, args, outputs, saved state and a `post-entrypoint`, `docker://` steps sharing the workspace, event and `HOME`, a Docker step that times out and must leave no container behind, an image that cannot be pulled failing the job setup, GitHub's own `actions/hello-world-docker-action`, and the real `actions/cache` saving a cache in one job, restoring it in the next and falling back to `restore-keys` when the lock file changes, with the runtime token masked. Package cache volumes are checked the same way: what one job leaves in `~/.npm` and `~/.cargo/registry` is there for the next job of the same repository, a job of another repository does not see it, and a binary installed in `~/.cargo/bin` does not carry over. Most use `alpine:3`, a few megabytes, which has no bash or node and so also exercises the `sh` fallback and the missing-Node report; the rest run on the real `catthehacker/ubuntu:act-24.04` image (about 570 MB on first pull).
 
 The workspace forbids `unsafe` and denies `unwrap` / `expect` outside tests: malformed input is always an error value, never a panic, and the expression parser caps nesting depth so hostile input cannot overflow the stack. CI runs the three commands above and then validates its own workflow and every fixture with `lcr check`.
 
