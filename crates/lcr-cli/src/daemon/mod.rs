@@ -17,7 +17,7 @@ use lcr_github::{
 };
 use lcr_queue::{Store, default_path};
 use lcr_workflow::graph::job_stages;
-use lcr_workflow::{TriggerDecision, parse_workflow};
+use lcr_workflow::{TriggerDecision, parse_workflow, skip_instruction};
 
 use crate::size::format_size;
 
@@ -269,7 +269,11 @@ async fn poll_repo(
                 for outcome in outcomes {
                     match outcome.verdict {
                         Verdict::Run { name, jobs } => {
-                            println!("  would run  {} — {name} ({jobs} jobs)", outcome.path);
+                            println!(
+                                "  would run  {} — {name} ({})",
+                                outcome.path,
+                                crate::plural(jobs, "job")
+                            );
                         }
                         Verdict::Skip(reason) => {
                             println!("  skip       {}: {reason}", outcome.path)
@@ -288,14 +292,26 @@ async fn poll_repo(
 }
 
 /// Los workflows con los que GitHub atendería el evento: en un push, los del commit empujado;
-/// en un pull request, los del commit de fusión de prueba. `Ok(Err(motivo))` cuando no hay
-/// commit del que leerlos (conflictos...).
+/// en un pull request, los del commit de fusión de prueba. `Ok(Err(motivo))` cuando no se lanza
+/// nada: el commit pide saltarse la CI o no hay commit del que leerlos (conflictos...).
 async fn workflows_for(
     app: &GithubApp,
     token: &AccessToken,
     repo: &RepoConfig,
     event: &PolledEvent,
 ) -> Result<Result<Vec<WorkflowFile>, String>, GithubError> {
+    let head = match &event.event {
+        RepoEvent::Push { after, .. } => after,
+        RepoEvent::PullRequest { pull, .. } => &pull.head_sha,
+    };
+    let message = app
+        .commit_message(token, &repo.owner, &repo.name, head)
+        .await?;
+    if let Some(instruction) = skip_instruction(&message) {
+        return Ok(Err(format!(
+            "the commit message says `{instruction}`, so GitHub does not run its workflows either"
+        )));
+    }
     let commit = match &event.event {
         RepoEvent::Push { after, .. } => after.clone(),
         RepoEvent::PullRequest { pull, .. } => {
