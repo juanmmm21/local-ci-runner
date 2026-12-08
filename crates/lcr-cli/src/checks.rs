@@ -13,8 +13,8 @@ use lcr_exec::{
 };
 use lcr_github::{
     AppCredentials, CheckAnnotation, CheckAnnotationLevel, CheckConclusion, CheckOutput,
-    CheckRunRef, DEFAULT_API_URL, GithubApp, InstallationTokens, NewCheckRun, StepAnnotation,
-    log_text,
+    CheckRunRef, DEFAULT_API_URL, GithubApp, InstallationTokens, LcrJobRef, NewCheckRun,
+    StepAnnotation, log_text,
 };
 use lcr_queue::UnitId;
 
@@ -286,7 +286,11 @@ impl CheckReporter {
         let new = NewCheckRun {
             name: name.to_owned(),
             head_sha: self.head_sha.clone(),
-            external_id: format!("lcr-{}-{}", self.run_id, unit.0),
+            external_id: LcrJobRef {
+                run_id: self.run_id,
+                unit: unit.0,
+            }
+            .external_id(),
         };
         let created = match self.tokens.token(self.installation_id).await {
             Ok(token) => {
