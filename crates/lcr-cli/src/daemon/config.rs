@@ -303,6 +303,18 @@ mod tests {
     }
 
     #[test]
+    fn the_example_in_the_repository_is_valid() {
+        let config = parse(include_str!("../../../../examples/daemon.toml")).unwrap();
+        assert_eq!(config.app_id, 6117842);
+        assert_eq!(
+            config.app_key,
+            PathBuf::from("/home/juan/.config/lcr/github-app.private-key.pem")
+        );
+        assert_eq!(config.repos.len(), 2);
+        assert!(!config.repos[1].watches_workflow("release.yml"));
+    }
+
+    #[test]
     fn a_minimal_config_gets_the_defaults() {
         let config = parse(
             r#"

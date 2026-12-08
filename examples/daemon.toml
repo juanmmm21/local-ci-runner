@@ -1,0 +1,30 @@
+# Configuration of `lcr daemon`. Copy it to ~/.config/lcr/daemon.toml and adjust.
+
+# The App ID shown on the GitHub App's settings page.
+app-id = 6117842
+# Its private key; relative paths start at this file's folder.
+app-key = "~/.config/lcr/github-app.private-key.pem"
+
+# Seconds between polls of each repository (at least 15). Unchanged repositories cost no API
+# quota: GitHub answers 304 to the conditional requests.
+poll-interval = 60
+
+# Most jobs running at once. Without it, as many 4-CPU jobs as fit in half the CPU cores.
+# max-jobs = 2
+
+# Disk for the cargo, npm, pip and Go caches of all repositories ("off" to keep none), and for
+# the actions/cache entries. The least recently used go first.
+dep-cache-max = "20G"
+actions-cache-max = "20G"
+
+# Run the jobs of a runner label on another image.
+# [images]
+# ubuntu-latest = "catthehacker/ubuntu:full-24.04"
+
+[[repo]]
+name = "juanmmm21/local-ci-runner"
+
+[[repo]]
+name = "juanmmm21/rvscope"
+# Only these files of .github/workflows; without it, all of them.
+workflows = ["ci.yml"]
