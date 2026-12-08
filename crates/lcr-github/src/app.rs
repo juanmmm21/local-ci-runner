@@ -43,6 +43,26 @@ struct InstallationBody {
     permissions: BTreeMap<String, String>,
 }
 
+/// La App tal como la ve GitHub (`GET /app`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AppInfo {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct RepositoriesBody {
+    total_count: usize,
+    repositories: Vec<RepositoryBody>,
+}
+
+#[derive(Deserialize)]
+struct RepositoryBody {
+    full_name: String,
+}
+
 #[derive(Deserialize)]
 struct AccountBody {
     login: String,
@@ -109,6 +129,48 @@ impl GithubApp {
         (self.clock)()
     }
 
+    pub async fn app_info(&self) -> Result<AppInfo, GithubError> {
+        let endpoint = "/app";
+        let response = send(self.as_app(Method::GET, endpoint)?, endpoint).await?;
+        read_json(response, endpoint).await
+    }
+
+    /// Las cuentas donde está instalada la App, con lo que se le concedió en cada una.
+    pub async fn installations(&self) -> Result<Vec<Installation>, GithubError> {
+        let mut installations = Vec::new();
+        for page in 1.. {
+            let endpoint = format!("/app/installations?per_page=100&page={page}");
+            let response = send(self.as_app(Method::GET, &endpoint)?, &endpoint).await?;
+            let batch: Vec<InstallationBody> = read_json(response, &endpoint).await?;
+            let done = batch.len() < 100;
+            installations.extend(batch.into_iter().map(installation));
+            if done {
+                break;
+            }
+        }
+        Ok(installations)
+    }
+
+    /// Repos (`dueño/nombre`) a los que llega un token de instalación.
+    pub async fn installation_repositories(
+        &self,
+        token: &AccessToken,
+    ) -> Result<Vec<String>, GithubError> {
+        let mut repositories = Vec::new();
+        for page in 1.. {
+            let endpoint = format!("/installation/repositories?per_page=100&page={page}");
+            let request = self.request(Method::GET, &endpoint, token.expose());
+            let response = send(request, &endpoint).await?;
+            let body: RepositoriesBody = read_json(response, &endpoint).await?;
+            let empty = body.repositories.is_empty();
+            repositories.extend(body.repositories.into_iter().map(|repo| repo.full_name));
+            if empty || repositories.len() >= body.total_count {
+                break;
+            }
+        }
+        Ok(repositories)
+    }
+
     /// La instalación que cubre `owner/repo`; [`GithubError::NotInstalled`] si no hay.
     pub async fn repo_installation(
         &self,
@@ -124,14 +186,7 @@ impl GithubApp {
             });
         }
         let body: InstallationBody = read_json(response, &endpoint).await?;
-        Ok(Installation {
-            id: body.id,
-            account: body
-                .account
-                .map(|account| account.login)
-                .unwrap_or_default(),
-            permissions: body.permissions,
-        })
+        Ok(installation(body))
     }
 
     pub async fn create_installation_token(
@@ -202,6 +257,17 @@ impl GithubApp {
             .bearer_auth(bearer)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION)
+    }
+}
+
+fn installation(body: InstallationBody) -> Installation {
+    Installation {
+        id: body.id,
+        account: body
+            .account
+            .map(|account| account.login)
+            .unwrap_or_default(),
+        permissions: body.permissions,
     }
 }
 

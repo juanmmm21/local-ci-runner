@@ -128,6 +128,56 @@ async fn access_token(
         .into_response()
 }
 
+async fn app_info(headers: HeaderMap) -> Response {
+    if !app_is_authenticated(&headers) {
+        return unauthorized();
+    }
+    axum::Json(json!({
+        "slug": "lcr-test",
+        "name": "lcr test",
+        "permissions": { "checks": "write", "contents": "read", "metadata": "read" }
+    }))
+    .into_response()
+}
+
+async fn installations(headers: HeaderMap) -> Response {
+    if !app_is_authenticated(&headers) {
+        return unauthorized();
+    }
+    axum::Json(json!([{
+        "id": 77,
+        "account": { "login": "juanmmm21" },
+        "permissions": { "checks": "write" }
+    }]))
+    .into_response()
+}
+
+async fn installation_repositories(headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let token_ok = headers.get("authorization").is_some_and(|value| {
+        value
+            .to_str()
+            .unwrap_or_default()
+            .starts_with("Bearer ghs_")
+    });
+    if !token_ok {
+        return unauthorized();
+    }
+    // 101 repos de 100 en 100, como pagina GitHub.
+    let page: usize = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("page="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1);
+    let repositories: Vec<Value> = (0..101)
+        .skip((page - 1) * 100)
+        .take(100)
+        .map(|index| json!({ "full_name": format!("juanmmm21/repo-{index}") }))
+        .collect();
+    axum::Json(json!({ "total_count": 101, "repositories": repositories })).into_response()
+}
+
 async fn revoke(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> StatusCode {
     let token = headers
         .get("authorization")
@@ -148,6 +198,9 @@ async fn start_fake() -> (String, Arc<Fake>) {
         .route("/repos/{owner}/{repo}/installation", get(installation))
         .route("/app/installations/{id}/access_tokens", post(access_token))
         .route("/installation/token", delete(revoke))
+        .route("/app", get(app_info))
+        .route("/app/installations", get(installations))
+        .route("/installation/repositories", get(installation_repositories))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -180,6 +233,27 @@ async fn finds_the_installation_of_a_repository() {
     assert!(
         matches!(missing, Err(GithubError::NotInstalled { ref repository }) if repository == "juanmmm21/not-installed")
     );
+}
+
+#[tokio::test]
+async fn lists_the_app_its_installations_and_their_repositories() {
+    let (url, _) = start_fake().await;
+    let app = Arc::new(app(&url, Arc::new(AtomicU64::new(NOW))));
+    let info = app.app_info().await.unwrap();
+    assert_eq!(info.slug, "lcr-test");
+    assert_eq!(info.permissions["checks"], "write");
+
+    let installations = app.installations().await.unwrap();
+    assert_eq!(installations.len(), 1);
+    assert_eq!(installations[0].account, "juanmmm21");
+
+    let token = InstallationTokens::new(app.clone())
+        .token(77)
+        .await
+        .unwrap();
+    let repositories = app.installation_repositories(&token).await.unwrap();
+    assert_eq!(repositories.len(), 101);
+    assert_eq!(repositories[100], "juanmmm21/repo-100");
 }
 
 #[tokio::test]

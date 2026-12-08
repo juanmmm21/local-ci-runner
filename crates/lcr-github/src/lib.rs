@@ -12,7 +12,7 @@ mod snapshot;
 mod token;
 mod tokens;
 
-pub use app::{DEFAULT_API_URL, GithubApp, Installation, TokenRequest};
+pub use app::{AppInfo, DEFAULT_API_URL, GithubApp, Installation, TokenRequest};
 pub use error::GithubError;
 pub use jwt::{APP_JWT_LIFETIME_SECS, AppCredentials, Clock, system_clock};
 pub use permissions::{
