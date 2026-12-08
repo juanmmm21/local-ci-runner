@@ -13,6 +13,7 @@ mod model;
 mod recorder;
 mod scheduler;
 mod schema;
+mod snapshots;
 mod store;
 
 pub use error::QueueError;

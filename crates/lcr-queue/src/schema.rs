@@ -97,6 +97,13 @@ CREATE UNIQUE INDEX concurrency_slots_running
     ON concurrency_slots (repository, group_key) WHERE state = 'running';
 CREATE INDEX concurrency_slots_group ON concurrency_slots (repository, group_key, id);
 "#,
+    r#"
+CREATE TABLE poll_snapshots (
+    repository TEXT PRIMARY KEY,
+    snapshot TEXT NOT NULL,
+    saved_at INTEGER NOT NULL
+);
+"#,
 ];
 
 /// Versión del esquema que entiende este `lcr`.
