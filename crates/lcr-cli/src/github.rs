@@ -1,10 +1,16 @@
 //! `lcr github check`: comprueba la GitHub App de punta a punta contra GitHub (clave, permisos,
 //! instalaciones y un sondeo de cada repo), para saber que el demonio podrá trabajar.
+//! `lcr github reruns`: enseña las re-ejecuciones pedidas desde GitHub en unos commits, con el
+//! mismo sondeo que usará el demonio (ADR 0015).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lcr_github::{AppCredentials, DEFAULT_API_URL, GithubApp, InstallationTokens, RepoPoller};
+use lcr_github::{
+    AppCredentials, DEFAULT_API_URL, GithubApp, InstallationTokens, RepoPoller, RerunWatcher,
+};
+
+use crate::checkout::inspect;
 
 /// Lo que la guía del README pide a la App: escribir checks y leer el código, los metadatos,
 /// las ejecuciones y los pull requests (sin este último, GitHub da 403 al listar los de un repo
@@ -35,12 +41,127 @@ pub fn default_key_path() -> PathBuf {
     config.join("lcr").join("github-app.private-key.pem")
 }
 
-pub fn check(args: &CheckArgs) -> Result<(), String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+pub struct RerunsArgs {
+    pub app_id: u64,
+    pub key: PathBuf,
+    pub api_url: Option<String>,
+    pub repo: Option<String>,
+    pub commits: Vec<String>,
+    pub workspace: PathBuf,
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
-    runtime.block_on(check_async(args))
+        .map_err(|error| format!("cannot start the async runtime: {error}"))
+}
+
+pub fn check(args: &CheckArgs) -> Result<(), String> {
+    runtime()?.block_on(check_async(args))
+}
+
+pub fn reruns(args: &RerunsArgs) -> Result<(), String> {
+    runtime()?.block_on(reruns_async(args))
+}
+
+/// Un SHA entero: el sondeo pregunta por commits concretos, no por ramas que se mueven.
+fn full_sha(text: &str) -> Result<String, String> {
+    let sha = text.trim().to_ascii_lowercase();
+    if sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(sha)
+    } else {
+        Err(format!(
+            "--commit `{text}`: expected a full 40-character commit SHA"
+        ))
+    }
+}
+
+async fn reruns_async(args: &RerunsArgs) -> Result<(), String> {
+    let (repo, commits) = match (&args.repo, args.commits.is_empty()) {
+        (Some(repo), false) => (repo.clone(), args.commits.clone()),
+        _ => {
+            let checkout = inspect(&args.workspace)?;
+            let repo = match (args.repo.clone(), checkout.repository) {
+                (Some(repo), _) | (None, Some(repo)) => repo,
+                (None, None) => {
+                    return Err(format!(
+                        "{}: `origin` is not a GitHub repository; pass --repo OWNER/NAME",
+                        checkout.root.display()
+                    ));
+                }
+            };
+            let commits = if args.commits.is_empty() {
+                vec![checkout.sha]
+            } else {
+                args.commits.clone()
+            };
+            (repo, commits)
+        }
+    };
+    let commits = commits
+        .iter()
+        .map(|commit| full_sha(commit))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| format!("--repo `{repo}`: expected OWNER/NAME"))?;
+
+    let pem = read_key(&args.key)?;
+    let credentials = AppCredentials::from_pem(args.app_id.to_string(), &pem)
+        .map_err(|error| error.to_string())?;
+    let api_url = args.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
+    let app = Arc::new(GithubApp::new(credentials, api_url).map_err(|error| error.to_string())?);
+    let installation = app
+        .repo_installation(owner, name)
+        .await
+        .map_err(|error| error.to_string())?;
+    let token = InstallationTokens::new(app.clone())
+        .token(installation.id)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let mut watcher = RerunWatcher::new(app.clone(), owner, name, args.app_id);
+    let now = app.now();
+    for commit in &commits {
+        watcher.watch(commit, now);
+    }
+    let report = watcher
+        .poll(&token)
+        .await
+        .map_err(|error| error.to_string())?;
+    for gone in &report.gone {
+        println!("{repo}@{gone}: GitHub does not know this commit");
+    }
+    if report.requests.is_empty() {
+        println!(
+            "No re-run asked for on {repo} at {} commit(s).",
+            commits.len() - report.gone.len()
+        );
+        return Ok(());
+    }
+    for request in &report.requests {
+        let branch = request
+            .head_branch
+            .as_deref()
+            .map(|branch| format!(" ({branch})"))
+            .unwrap_or_default();
+        println!(
+            "Re-run asked for on {repo}@{}{branch}, check suite {}:",
+            request.head_sha, request.suite_id
+        );
+        for check in &request.checks {
+            let conclusion = check.conclusion.as_deref().unwrap_or("none");
+            match check.lcr_job() {
+                Some(job) => println!(
+                    "  {} (was {conclusion}): lcr run {}, job {}",
+                    check.name, job.run_id, job.unit
+                ),
+                None => println!("  {} (was {conclusion}): not created by lcr", check.name),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_key(path: &Path) -> Result<Vec<u8>, String> {
@@ -166,4 +287,21 @@ async fn check_async(args: &CheckArgs) -> Result<(), String> {
     }
     println!("All good: {polled} repositories polled.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_full_shas_are_watched() {
+        let sha = "EB43C1376F8A7C54D37967F953ADE150A9AB1993";
+        assert_eq!(
+            full_sha(sha).as_deref(),
+            Ok(sha.to_ascii_lowercase().as_str())
+        );
+        assert!(full_sha("eb43c13").is_err());
+        assert!(full_sha("main").is_err());
+        assert!(full_sha(&"g".repeat(40)).is_err());
+    }
 }

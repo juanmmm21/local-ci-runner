@@ -137,6 +137,28 @@ enum GithubCommand {
         #[arg(long = "repo", value_name = "OWNER/NAME")]
         repos: Vec<String>,
     },
+    /// Show the re-runs asked for on GitHub (the `Re-run` buttons of the app's checks) on
+    /// some commits. Without webhooks lcr sees them by polling the app's check suite.
+    Reruns {
+        /// The App ID shown on the app's settings page.
+        #[arg(long, env = "LCR_GITHUB_APP_ID")]
+        app_id: u64,
+        /// The app's private key (default: `~/.config/lcr/github-app.private-key.pem`).
+        #[arg(long, env = "LCR_GITHUB_APP_KEY", value_name = "PATH")]
+        key: Option<PathBuf>,
+        /// GitHub API URL, for GitHub Enterprise.
+        #[arg(long, value_name = "URL")]
+        api_url: Option<String>,
+        /// Repository (`owner/name`); default, the `origin` of the checkout in --workspace.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: Option<String>,
+        /// Commits to look at (full SHA, repeatable); default, HEAD of --workspace.
+        #[arg(long = "commit", value_name = "SHA")]
+        commits: Vec<String>,
+        /// Checkout used for the defaults.
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -212,6 +234,24 @@ fn main() -> ExitCode {
             key: key.unwrap_or_else(github::default_key_path),
             api_url,
             repos,
+        }),
+        Command::Github {
+            command:
+                GithubCommand::Reruns {
+                    app_id,
+                    key,
+                    api_url,
+                    repo,
+                    commits,
+                    workspace,
+                },
+        } => github::reruns(&github::RerunsArgs {
+            app_id,
+            key: key.unwrap_or_else(github::default_key_path),
+            api_url,
+            repo,
+            commits,
+            workspace,
         }),
     };
     match result {
