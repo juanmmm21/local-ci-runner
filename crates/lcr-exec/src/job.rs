@@ -127,8 +127,9 @@ pub enum JobEvent<'a> {
     JobLog(&'a LogEntry),
 }
 
-/// Quien lanza el job se queda con esto para cancelarlo (Ctrl+C, `cancel-in-progress`…).
-#[derive(Debug)]
+/// Quien lanza el job se queda con esto para cancelarlo (Ctrl+C, `cancel-in-progress`…). Se
+/// puede clonar: el grupo de `concurrency` del job también tiene que poder cancelarlo.
+#[derive(Debug, Clone)]
 pub struct CancelHandle {
     sender: watch::Sender<bool>,
 }
@@ -169,7 +170,7 @@ impl CancelToken {
 
     /// Termina cuando se pide cancelar. Si el [`CancelHandle`] desaparece sin cancelar, ya no
     /// lo hará nunca.
-    async fn cancelled(&mut self) {
+    pub async fn cancelled(&mut self) {
         match &mut self.receiver {
             Some(receiver) => {
                 if receiver.wait_for(|cancelled| *cancelled).await.is_err() {
