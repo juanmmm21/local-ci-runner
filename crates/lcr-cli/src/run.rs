@@ -170,6 +170,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         checks: checks.as_ref(),
         job_tokens: None,
         slots: None,
+        job_groups: None,
         debug: args.debug,
         log_prefix: String::new(),
         prefixed: max_jobs > 1 && workflow_runs_several(workflow, args.job.as_deref()),

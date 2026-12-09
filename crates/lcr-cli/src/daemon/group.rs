@@ -3,7 +3,6 @@
 //! Lógica pura; quién corre y quién espera lo decide el almacén (`Store::claim_group`).
 
 use lcr_exec::RunInfo;
-use lcr_queue::GroupHolder;
 use lcr_workflow::plan::{PlanError, ResolvedConcurrency, resolve_concurrency};
 use lcr_workflow::{DispatchInputs, Workflow};
 
@@ -61,18 +60,8 @@ pub fn unclaimed_reason(group: &ResolvedConcurrency, problem: &str) -> String {
     )
 }
 
-/// La ejecución de un dueño de grupo, si es una ejecución entera (los de job llegan con la
-/// porción del `concurrency` de job entre ejecuciones).
-pub fn run_holder(holder: GroupHolder) -> Option<i64> {
-    match holder {
-        GroupHolder::Run(run) => Some(run.0),
-        GroupHolder::Job(_) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use lcr_queue::{JobId, RunId};
     use lcr_workflow::{ConcurrencyQueue, parse_workflow};
     use serde_json::json;
 
@@ -146,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn reasons_name_the_group_and_only_runs_are_handled_for_now() {
+    fn reasons_name_the_group() {
         let group = ResolvedConcurrency {
             group: "ci-refs/heads/main".into(),
             cancel_in_progress: false,
@@ -155,7 +144,5 @@ mod tests {
         assert!(displaced_reason(&group, 9).contains("run 9 is newer"));
         assert!(rejected_reason(&group).contains("100 runs waiting"));
         assert!(unclaimed_reason(&group, "disk I/O error").ends_with("disk I/O error"));
-        assert_eq!(run_holder(GroupHolder::Run(RunId(3))), Some(3));
-        assert_eq!(run_holder(GroupHolder::Job(JobId(3))), None);
     }
 }

@@ -39,6 +39,7 @@ use crate::execute::{
     prune_dependency_caches, start_results, summary_line,
 };
 use crate::history::History;
+use crate::job_groups::{JobGroups, RunGroupEvent};
 use crate::run::default_max_jobs;
 use crate::size::format_size;
 
@@ -285,10 +286,11 @@ async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), Strin
     }
     println!("{}", describe_limits(config));
 
-    let runner = if args.dry_run {
-        None
+    let (runner, group_events) = if args.dry_run {
+        (None, None)
     } else {
-        Some(Runner::start(config, app.clone(), tokens.clone(), &db_path).await?)
+        let (runner, events) = Runner::start(config, app.clone(), tokens.clone(), &db_path).await?;
+        (Some(runner), Some(events))
     };
     let (cancel_tx, cancel) = watch::channel(false);
     let dry_run = args.dry_run;
@@ -315,8 +317,10 @@ async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), Strin
         requests: requests_tx,
     };
     let running = async {
-        if let Some(runner) = &runner {
-            runner.serve(requests_rx, done_tx, cancel.clone()).await;
+        if let (Some(runner), Some(group_events)) = (&runner, group_events) {
+            runner
+                .serve(requests_rx, group_events, done_tx, cancel.clone())
+                .await;
         }
     };
     let (watched_result, ()) = tokio::join!(
@@ -788,9 +792,9 @@ struct Runner<'a> {
     max_jobs: usize,
     /// Plazas de jobs para todas las ejecuciones juntas.
     slots: Semaphore,
-    /// Para los grupos de `concurrency` entre ejecuciones; el historial de cada una va por su
-    /// lado.
-    store: Store,
+    /// Los grupos de `concurrency` entre ejecuciones, de workflow y de job, con su propio
+    /// almacén; el historial de cada ejecución va por su lado.
+    groups: JobGroups,
 }
 
 impl<'a> Runner<'a> {
@@ -799,7 +803,7 @@ impl<'a> Runner<'a> {
         app: Arc<GithubApp>,
         tokens: Arc<InstallationTokens>,
         db_path: &'a Path,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, mpsc::UnboundedReceiver<RunGroupEvent>), String> {
         let actions_root = ActionStore::default_root()
             .ok_or_else(|| "cannot find a cache directory for actions: set HOME".to_owned())?;
         let actions = ActionStore::new(actions_root).map_err(|problem| problem.to_string())?;
@@ -817,7 +821,8 @@ impl<'a> Runner<'a> {
         let max_jobs = config.max_jobs.unwrap_or_else(default_max_jobs);
         let store =
             Store::open(db_path).map_err(|problem| format!("{}: {problem}", db_path.display()))?;
-        Ok(Self {
+        let (groups, group_events) = JobGroups::new(store);
+        let runner = Self {
             config,
             app,
             tokens,
@@ -828,8 +833,9 @@ impl<'a> Runner<'a> {
             marks: UsageMarks::default_dir().map(UsageMarks::new),
             max_jobs,
             slots: Semaphore::new(max_jobs),
-            store,
-        })
+            groups,
+        };
+        Ok((runner, group_events))
     }
 
     /// Corre las ejecuciones que llegan, varias a la vez, y avisa de cada una al acabar. Termina
@@ -841,6 +847,7 @@ impl<'a> Runner<'a> {
     async fn serve(
         &self,
         mut requests: mpsc::UnboundedReceiver<RunRequest>,
+        mut group_events: mpsc::UnboundedReceiver<RunGroupEvent>,
         done: mpsc::UnboundedSender<usize>,
         mut cancel: watch::Receiver<bool>,
     ) {
@@ -862,11 +869,12 @@ impl<'a> Runner<'a> {
                     Some(request) => self.admit(self.prepare(request), &mut lanes).await,
                     None => open = false,
                 },
+                Some(event) = group_events.recv() => self.group_event(event, &mut lanes).await,
                 Some((repo, launch)) = lanes.running.next() => {
                     // Si la tarea que sondea ya ha salido, no hay foto que guardar.
                     let _ = lanes.done.send(repo);
                     if let Some((Some(run), _)) = lanes.cancels.remove(&launch) {
-                        self.release(run, &mut lanes);
+                        self.release(run);
                     }
                 },
                 Ok(()) = cancel.changed(), if !lanes.stopping => if *cancel.borrow() {
@@ -961,36 +969,31 @@ impl<'a> Runner<'a> {
             let reason = group::unclaimed_reason(&group, "the run is not in the history");
             return self.fail_unplanned(prepared, &reason, lanes).await;
         };
-        let claim = match self.store.claim_group(GroupHolder::Run(run), &group) {
+        let claim = match self
+            .groups
+            .store()
+            .claim_group(GroupHolder::Run(run), &group)
+        {
             Ok(claim) => claim,
             Err(problem) => {
                 let reason = group::unclaimed_reason(&group, &problem.to_string());
                 return self.fail_unplanned(prepared, &reason, lanes).await;
             }
         };
-        let newer = prepared.run.run_id;
+        let reason = group::displaced_reason(&group, prepared.run.run_id);
         for holder in claim.displaced {
-            if let Some(waiting) =
-                group::run_holder(holder).and_then(|id| lanes.waiting.remove(&RunId(id)))
-            {
-                let reason = group::displaced_reason(&group, newer);
-                self.close_unstarted(waiting, &reason, lanes).await;
-            }
+            // Las ejecuciones las cierra `group_event`; los jobs, su propia espera.
+            self.groups.displace(holder, &reason);
         }
         if let Some(holder) = claim.cancel_running {
             println!(
                 "{}cancels {holder}: newer in the concurrency group `{}` with cancel-in-progress",
                 prepared.prefix, group.group
             );
-            let target = group::run_holder(holder).map(RunId);
-            for (run, sender) in lanes.cancels.values() {
-                if run.is_some() && *run == target {
-                    let _ = sender.send(true);
-                }
-            }
+            self.groups.cancel(holder);
         }
         for holder in claim.started {
-            self.start_waiting(holder, lanes);
+            self.groups.start(holder);
         }
         match claim.admission {
             Admission::Running => self.launch(prepared, lanes),
@@ -1009,9 +1012,9 @@ impl<'a> Runner<'a> {
     }
 
     /// Saca del grupo a una ejecución que ha terminado y arranca a la siguiente que esperaba.
-    fn release<'s>(&'s self, run: RunId, lanes: &mut Lanes<'s>) {
-        match self.store.release_group(GroupHolder::Run(run)) {
-            Ok(Some(next)) => self.start_waiting(next, lanes),
+    fn release(&self, run: RunId) {
+        match self.groups.store().release_group(GroupHolder::Run(run)) {
+            Ok(Some(next)) => self.groups.start(next),
             Ok(None) => {}
             Err(problem) => eprintln!(
                 "warning: run {run} cannot leave its concurrency group: {problem}; the next \
@@ -1020,19 +1023,34 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Arranca una ejecución que esperaba en un grupo y a la que le ha llegado el turno. Si no
-    /// es de este demonio (un resto de otro proceso), no hay nada que arrancar.
-    fn start_waiting<'s>(&'s self, holder: GroupHolder, lanes: &mut Lanes<'s>) {
-        let Some(waiting) =
-            group::run_holder(holder).and_then(|id| lanes.waiting.remove(&RunId(id)))
-        else {
-            return;
-        };
-        println!(
-            "{}its turn in the concurrency group: starting",
-            waiting.prefix
-        );
-        self.launch(waiting, lanes);
+    /// Lo que un grupo pide sobre una ejecución entera: arrancar a la que esperaba y le llega
+    /// el turno, cerrar a la que sustituye otra más nueva o cancelar a la que corre. Si no es
+    /// de este demonio (un resto de otro proceso), no hay nada que hacer.
+    async fn group_event<'s>(&'s self, event: RunGroupEvent, lanes: &mut Lanes<'s>) {
+        match event {
+            RunGroupEvent::Start(run) => {
+                let Some(waiting) = lanes.waiting.remove(&run) else {
+                    return;
+                };
+                println!(
+                    "{}its turn in the concurrency group: starting",
+                    waiting.prefix
+                );
+                self.launch(waiting, lanes);
+            }
+            RunGroupEvent::Displaced { run, reason } => {
+                if let Some(waiting) = lanes.waiting.remove(&run) {
+                    self.close_unstarted(waiting, &reason, lanes).await;
+                }
+            }
+            RunGroupEvent::Cancel(run) => {
+                for (running, sender) in lanes.cancels.values() {
+                    if *running == Some(run) {
+                        let _ = sender.send(true);
+                    }
+                }
+            }
+        }
     }
 
     /// Pone a correr la ejecución con su propio aviso de cancelar.
@@ -1060,10 +1078,14 @@ impl<'a> Runner<'a> {
     ) {
         println!("{}{reason}", prepared.prefix);
         if let Some(history) = &prepared.history {
-            match self.store.cancel_pending_run(history.run_id(), reason) {
+            match self
+                .groups
+                .store()
+                .cancel_pending_run(history.run_id(), reason)
+            {
                 Ok(started) => {
                     for holder in started {
-                        self.start_waiting(holder, lanes);
+                        self.groups.start(holder);
                     }
                 }
                 Err(problem) => eprintln!(
@@ -1159,6 +1181,7 @@ impl<'a> Runner<'a> {
             checks: Some(&checks),
             job_tokens: Some(&job_tokens),
             slots: Some(&self.slots),
+            job_groups: Some(&self.groups),
             debug: false,
             log_prefix: prefix.clone(),
             prefixed: true,

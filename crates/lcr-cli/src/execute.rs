@@ -21,7 +21,7 @@ use lcr_exec::{
     run_job,
 };
 use lcr_github::{GithubApp, GithubError, Installation, InstallationToken, job_token_permissions};
-use lcr_queue::{Decision, JobId, NewJob, Scheduler, Unit, UnitId};
+use lcr_queue::{Decision, JobId, NewJob, RunId, Scheduler, Unit, UnitId};
 use lcr_results::{JobGrant, ResultsServer};
 use lcr_workflow::expr::{Contexts, ExprValue};
 use lcr_workflow::{DispatchInputs, Workflow};
@@ -31,6 +31,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::checkout::{Checkout, copy_checkout};
 use crate::checks::{CheckReporter, JobLog, check_conclusion, job_output, not_run_output};
 use crate::history::History;
+use crate::job_groups::{Claimant, Entry, JobGroups, Turn};
 use crate::size::format_size;
 
 /// De dónde sale la carpeta que ve cada job en `/github/workspace`.
@@ -77,6 +78,9 @@ pub struct Shared<'a> {
     /// Plazas de jobs de todo el proceso: el demonio corre varias ejecuciones a la vez y el
     /// límite de jobs es para todas juntas.
     pub slots: Option<&'a Semaphore>,
+    /// Grupos de `concurrency` de job compartidos con otras ejecuciones (solo el demonio):
+    /// cada job con grupo pide sitio antes de arrancar (ADR 0020).
+    pub job_groups: Option<&'a JobGroups>,
     pub debug: bool,
     /// Delante de cada línea del log (el demonio pone el repo y la ejecución).
     pub log_prefix: String,
@@ -89,6 +93,8 @@ enum UnitEnd {
     Ran(JobResult),
     /// No se pudo correr; el motivo ya está en su log y va al check.
     NotRun(String),
+    /// Se canceló antes de arrancar (su grupo de `concurrency`); el motivo ya está en su log.
+    Cancelled(String),
     /// Docker o el runner fallaron: el job cuenta como fallido y se avisa al final.
     RunnerError(String),
 }
@@ -130,10 +136,11 @@ pub async fn drive(
                         continue;
                     };
                     let (handle, token) = CancelHandle::new();
+                    let group_cancel = handle.clone();
                     handles.insert(id, handle);
                     let record = records.get(&id).copied();
                     running.push(async move {
-                        let end = run_unit(shared, &unit, token, record).await;
+                        let end = run_unit(shared, &unit, group_cancel, token, record).await;
                         (unit.id, end)
                     });
                 }
@@ -197,6 +204,9 @@ pub async fn drive(
                     UnitEnd::NotRun(_) => {
                         scheduler.finished(id, JobConclusion::Failure, false, IndexMap::new());
                     }
+                    UnitEnd::Cancelled(_) => {
+                        scheduler.finished(id, JobConclusion::Cancelled, false, IndexMap::new());
+                    }
                     UnitEnd::RunnerError(error) => {
                         runner_errors.push(error);
                         scheduler.finished(id, JobConclusion::Failure, false, IndexMap::new());
@@ -212,8 +222,133 @@ pub async fn drive(
     }
 }
 
-/// Corre un job y, con checks, lleva su check run de en curso a resultado.
+/// Corre un job y, con checks, lleva su check run de en curso a resultado. Si el job tiene un
+/// grupo de `concurrency` compartido con otras ejecuciones, antes espera su turno en él y al
+/// acabar lo deja libre.
 async fn run_unit(
+    shared: &Shared<'_>,
+    unit: &Unit,
+    cancel: CancelHandle,
+    token: CancelToken,
+    record: Option<JobId>,
+) -> UnitEnd {
+    let (Some(groups), Some(group)) = (shared.job_groups, unit.concurrency.as_ref()) else {
+        return run_unit_admitted(shared, unit, token, record).await;
+    };
+    let entered = match record {
+        Some(job) => {
+            let run = shared
+                .history
+                .map_or(RunId(0), crate::history::History::run_id);
+            wait_for_group(groups, group, unit, job, run, cancel, token.clone()).await
+        }
+        // Sin historial no hay id con el que apuntar el job en el grupo.
+        None => Err(NotStarted::Failed(format!(
+            "not run: the concurrency group `{}` could not be claimed: the job is not in the \
+             history",
+            group.group
+        ))),
+    };
+    let end = match entered {
+        Ok(()) => run_unit_admitted(shared, unit, token, record).await,
+        Err(not_started) => close_not_started(shared, unit, record, not_started).await,
+    };
+    if let Some(job) = record {
+        groups.leave(job);
+    }
+    end
+}
+
+/// Por qué un job con grupo no llega a correr.
+enum NotStarted {
+    /// Sustituido por otro más nuevo, fila llena o ejecución cancelada mientras esperaba.
+    Cancelled(String),
+    /// El grupo no se pudo apuntar.
+    Failed(String),
+}
+
+/// Pide sitio en el grupo y, si otro lo tiene, espera su turno.
+async fn wait_for_group(
+    groups: &JobGroups,
+    group: &lcr_workflow::plan::ResolvedConcurrency,
+    unit: &Unit,
+    job: JobId,
+    run: RunId,
+    cancel: CancelHandle,
+    mut token: CancelToken,
+) -> Result<(), NotStarted> {
+    let claimant = Claimant {
+        job,
+        run,
+        name: &unit.name,
+        cancel,
+    };
+    let turn = match groups.claim(claimant, group) {
+        Entry::Admitted => return Ok(()),
+        Entry::Refused {
+            cancelled: true,
+            reason,
+        } => return Err(NotStarted::Cancelled(reason)),
+        Entry::Refused { reason, .. } => return Err(NotStarted::Failed(reason)),
+        Entry::Waiting(turn) => turn,
+    };
+    if token.is_cancelled() {
+        return Err(NotStarted::Cancelled(WAIT_CANCELLED.to_owned()));
+    }
+    tokio::select! {
+        turn = turn => match turn {
+            Ok(Turn::Go) => Ok(()),
+            Ok(Turn::Cancelled(reason)) => Err(NotStarted::Cancelled(reason)),
+            Err(_) => Err(NotStarted::Failed(format!(
+                "not run: lcr lost track of the concurrency group `{}` while waiting",
+                group.group
+            ))),
+        },
+        () = token.cancelled() => Err(NotStarted::Cancelled(WAIT_CANCELLED.to_owned())),
+    }
+}
+
+const WAIT_CANCELLED: &str =
+    "cancelled before it started: the run was cancelled while it waited for its concurrency group";
+
+/// Un job que se queda sin correr por su grupo: log, historial y check.
+async fn close_not_started(
+    shared: &Shared<'_>,
+    unit: &Unit,
+    record: Option<JobId>,
+    not_started: NotStarted,
+) -> UnitEnd {
+    let (conclusion, reason) = match &not_started {
+        NotStarted::Cancelled(reason) => (JobConclusion::Cancelled, reason),
+        NotStarted::Failed(reason) => (JobConclusion::Failure, reason),
+    };
+    let prefix = &shared.log_prefix;
+    println!(
+        "\n{prefix}▶ {}\n{prefix}  {reason}\n{prefix}  ✗ {}",
+        unit.name,
+        conclusion.as_str()
+    );
+    if let (Some(history), Some(record)) = (shared.history, record) {
+        history.not_started(record, conclusion, reason);
+    }
+    if let Some(checks) = shared.checks {
+        checks
+            .completed(
+                unit.id,
+                &unit.name,
+                check_conclusion(conclusion),
+                &not_run_output(conclusion, reason),
+            )
+            .await;
+    }
+    match not_started {
+        NotStarted::Cancelled(reason) => UnitEnd::Cancelled(reason),
+        NotStarted::Failed(reason) => UnitEnd::NotRun(reason),
+    }
+}
+
+/// Corre un job que ya puede arrancar y, con checks, lleva su check run de en curso a resultado.
+async fn run_unit_admitted(
     shared: &Shared<'_>,
     unit: &Unit,
     token: CancelToken,
@@ -238,6 +373,10 @@ async fn run_unit(
         UnitEnd::NotRun(reason) | UnitEnd::RunnerError(reason) => (
             check_conclusion(JobConclusion::Failure),
             not_run_output(JobConclusion::Failure, reason),
+        ),
+        UnitEnd::Cancelled(reason) => (
+            check_conclusion(JobConclusion::Cancelled),
+            not_run_output(JobConclusion::Cancelled, reason),
         ),
     };
     checks
@@ -775,3 +914,7 @@ fn passed_strict(result: &JobResult) -> bool {
         JobConclusion::Success | JobConclusion::Skipped
     )
 }
+
+#[cfg(test)]
+#[path = "execute_groups_tests.rs"]
+mod groups;

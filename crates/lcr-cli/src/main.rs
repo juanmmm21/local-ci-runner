@@ -4,6 +4,7 @@ mod daemon;
 mod execute;
 mod github;
 mod history;
+mod job_groups;
 mod run;
 mod size;
 
