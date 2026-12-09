@@ -9,12 +9,15 @@
 
 pub mod config;
 pub mod event;
+pub mod group;
 pub mod rerun;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
 use lcr_exec::{ActionStore, Engine, RunInfo, UsageMarks};
 use lcr_github::{
@@ -22,7 +25,9 @@ use lcr_github::{
     InstallationTokens, MergeCommit, PolledEvent, RepoEvent, RepoPoller, RepoSnapshot,
     RerunRequest, RerunWatcher, WorkflowFile,
 };
-use lcr_queue::{Limits, NewRun, RunId, Scheduler, Store, UnitId, default_path};
+use lcr_queue::{
+    Admission, GroupHolder, Limits, NewRun, RunId, Scheduler, Store, UnitId, default_path,
+};
 use lcr_results::ResultsServer;
 use lcr_workflow::graph::job_stages;
 use lcr_workflow::{DispatchInputs, TriggerDecision, Workflow, parse_workflow, skip_instruction};
@@ -783,6 +788,9 @@ struct Runner<'a> {
     max_jobs: usize,
     /// Plazas de jobs para todas las ejecuciones juntas.
     slots: Semaphore,
+    /// Para los grupos de `concurrency` entre ejecuciones; el historial de cada una va por su
+    /// lado.
+    store: Store,
 }
 
 impl<'a> Runner<'a> {
@@ -807,6 +815,8 @@ impl<'a> Runner<'a> {
         }
         let results = start_results(&engine).await;
         let max_jobs = config.max_jobs.unwrap_or_else(default_max_jobs);
+        let store =
+            Store::open(db_path).map_err(|problem| format!("{}: {problem}", db_path.display()))?;
         Ok(Self {
             config,
             app,
@@ -818,53 +828,70 @@ impl<'a> Runner<'a> {
             marks: UsageMarks::default_dir().map(UsageMarks::new),
             max_jobs,
             slots: Semaphore::new(max_jobs),
+            store,
         })
     }
 
     /// Corre las ejecuciones que llegan, varias a la vez, y avisa de cada una al acabar. Termina
-    /// cuando la tarea que sondea suelta su lado y no queda nada corriendo.
+    /// cuando la tarea que sondea suelta su lado y no queda nada corriendo ni esperando.
+    ///
+    /// Cada ejecución pide antes sitio en el grupo de su `concurrency` (ADR 0019): las que
+    /// esperan no arrancan hasta que la que corre libera el grupo, y cada una tiene su propio
+    /// aviso de cancelar (el Ctrl+C global se reparte entre todas).
     async fn serve(
         &self,
         mut requests: mpsc::UnboundedReceiver<RunRequest>,
         done: mpsc::UnboundedSender<usize>,
-        cancel: watch::Receiver<bool>,
+        mut cancel: watch::Receiver<bool>,
     ) {
-        let mut running = FuturesUnordered::new();
+        let mut lanes = Lanes {
+            running: FuturesUnordered::new(),
+            cancels: HashMap::new(),
+            launched: 0,
+            waiting: HashMap::new(),
+            stopping: *cancel.borrow(),
+            done,
+        };
         let mut open = true;
         loop {
-            if !open && running.is_empty() {
+            if !open && lanes.running.is_empty() && lanes.waiting.is_empty() {
                 return;
             }
             tokio::select! {
                 request = requests.recv(), if open => match request {
-                    Some(request) => {
-                        let cancel = cancel.clone();
-                        running.push(async move {
-                            let repo = request.repo;
-                            self.execute(request, cancel).await;
-                            repo
-                        });
-                    }
+                    Some(request) => self.admit(self.prepare(request), &mut lanes).await,
                     None => open = false,
                 },
-                Some(repo) = running.next() => {
+                Some((repo, launch)) = lanes.running.next() => {
                     // Si la tarea que sondea ya ha salido, no hay foto que guardar.
-                    let _ = done.send(repo);
-                }
+                    let _ = lanes.done.send(repo);
+                    if let Some((Some(run), _)) = lanes.cancels.remove(&launch) {
+                        self.release(run, &mut lanes);
+                    }
+                },
+                Ok(()) = cancel.changed(), if !lanes.stopping => if *cancel.borrow() {
+                    lanes.stopping = true;
+                    for (_, sender) in lanes.cancels.values() {
+                        let _ = sender.send(true);
+                    }
+                    for (_, waiting) in std::mem::take(&mut lanes.waiting) {
+                        self.close_unstarted(waiting, group::STOPPED_REASON, &mut lanes).await;
+                    }
+                },
             }
         }
     }
 
-    /// Una ejecución entera: historial, checks, planificador y jobs.
-    async fn execute(&self, request: RunRequest, mut cancel: watch::Receiver<bool>) {
+    /// Apunta la ejecución en el historial con su semilla y prepara sus checks. Aún no corre.
+    fn prepare(&self, request: RunRequest) -> Prepared {
         let RunRequest {
+            repo,
             workflow,
             workflow_path,
             mut run,
             head_sha,
             installation,
             from_fork,
-            ..
         } = request;
         let repository = run.repository.clone();
         let (owner, name) = repository
@@ -904,6 +931,190 @@ impl<'a> Runner<'a> {
             workflow_path,
             run.run_id,
         );
+        Prepared {
+            repo,
+            workflow,
+            run,
+            installation,
+            from_fork,
+            history,
+            checks,
+            prefix,
+        }
+    }
+
+    /// Pide sitio en el grupo del workflow y hace lo que diga el almacén: arrancar, esperar,
+    /// cerrar sin correr, cancelar la que corre o sacar de la espera a las que sustituye.
+    async fn admit<'s>(&'s self, prepared: Prepared, lanes: &mut Lanes<'s>) {
+        if lanes.stopping {
+            self.close_unstarted(prepared, group::STOPPED_REASON, lanes)
+                .await;
+            return;
+        }
+        let group = match group::workflow_group(&prepared.workflow, &prepared.run) {
+            Ok(Some(group)) => group,
+            Ok(None) => return self.launch(prepared, lanes),
+            Err(reason) => return self.fail_unplanned(prepared, &reason, lanes).await,
+        };
+        let Some(run) = prepared.history.as_ref().map(History::run_id) else {
+            // Sin historial no hay dónde apuntar el grupo.
+            let reason = group::unclaimed_reason(&group, "the run is not in the history");
+            return self.fail_unplanned(prepared, &reason, lanes).await;
+        };
+        let claim = match self.store.claim_group(GroupHolder::Run(run), &group) {
+            Ok(claim) => claim,
+            Err(problem) => {
+                let reason = group::unclaimed_reason(&group, &problem.to_string());
+                return self.fail_unplanned(prepared, &reason, lanes).await;
+            }
+        };
+        let newer = prepared.run.run_id;
+        for holder in claim.displaced {
+            if let Some(waiting) =
+                group::run_holder(holder).and_then(|id| lanes.waiting.remove(&RunId(id)))
+            {
+                let reason = group::displaced_reason(&group, newer);
+                self.close_unstarted(waiting, &reason, lanes).await;
+            }
+        }
+        if let Some(holder) = claim.cancel_running {
+            println!(
+                "{}cancels {holder}: newer in the concurrency group `{}` with cancel-in-progress",
+                prepared.prefix, group.group
+            );
+            let target = group::run_holder(holder).map(RunId);
+            for (run, sender) in lanes.cancels.values() {
+                if run.is_some() && *run == target {
+                    let _ = sender.send(true);
+                }
+            }
+        }
+        for holder in claim.started {
+            self.start_waiting(holder, lanes);
+        }
+        match claim.admission {
+            Admission::Running => self.launch(prepared, lanes),
+            Admission::Pending => {
+                println!(
+                    "{}waiting: another run holds the concurrency group `{}`",
+                    prepared.prefix, group.group
+                );
+                lanes.waiting.insert(run, prepared);
+            }
+            Admission::Rejected => {
+                self.close_unstarted(prepared, &group::rejected_reason(&group), lanes)
+                    .await;
+            }
+        }
+    }
+
+    /// Saca del grupo a una ejecución que ha terminado y arranca a la siguiente que esperaba.
+    fn release<'s>(&'s self, run: RunId, lanes: &mut Lanes<'s>) {
+        match self.store.release_group(GroupHolder::Run(run)) {
+            Ok(Some(next)) => self.start_waiting(next, lanes),
+            Ok(None) => {}
+            Err(problem) => eprintln!(
+                "warning: run {run} cannot leave its concurrency group: {problem}; the next \
+                 run in it starts when lcr daemon restarts"
+            ),
+        }
+    }
+
+    /// Arranca una ejecución que esperaba en un grupo y a la que le ha llegado el turno. Si no
+    /// es de este demonio (un resto de otro proceso), no hay nada que arrancar.
+    fn start_waiting<'s>(&'s self, holder: GroupHolder, lanes: &mut Lanes<'s>) {
+        let Some(waiting) =
+            group::run_holder(holder).and_then(|id| lanes.waiting.remove(&RunId(id)))
+        else {
+            return;
+        };
+        println!(
+            "{}its turn in the concurrency group: starting",
+            waiting.prefix
+        );
+        self.launch(waiting, lanes);
+    }
+
+    /// Pone a correr la ejecución con su propio aviso de cancelar.
+    fn launch<'s>(&'s self, prepared: Prepared, lanes: &mut Lanes<'s>) {
+        let (sender, cancel) = watch::channel(lanes.stopping);
+        let run = prepared.history.as_ref().map(History::run_id);
+        lanes.launched += 1;
+        let launch = lanes.launched;
+        // El emisor vive en `cancels` hasta que la ejecución acaba: si se soltara antes, `drive`
+        // dejaría de oír el Ctrl+C.
+        lanes.cancels.insert(launch, (run, sender));
+        let repo = prepared.repo;
+        lanes.running.push(Box::pin(async move {
+            self.execute(prepared, cancel).await;
+            (repo, launch)
+        }));
+    }
+
+    /// Cierra como cancelada una ejecución que no llegó a correr, con un check que dice por qué.
+    async fn close_unstarted<'s>(
+        &'s self,
+        prepared: Prepared,
+        reason: &str,
+        lanes: &mut Lanes<'s>,
+    ) {
+        println!("{}{reason}", prepared.prefix);
+        if let Some(history) = &prepared.history {
+            match self.store.cancel_pending_run(history.run_id(), reason) {
+                Ok(started) => {
+                    for holder in started {
+                        self.start_waiting(holder, lanes);
+                    }
+                }
+                Err(problem) => eprintln!(
+                    "{}warning: the history of this run is incomplete: {problem}",
+                    prepared.prefix
+                ),
+            }
+        }
+        let cancelled = lcr_exec::JobConclusion::Cancelled;
+        prepared
+            .checks
+            .completed(
+                UnitId(0),
+                &prepared.run.workflow,
+                check_conclusion(cancelled),
+                &not_run_output(cancelled, reason),
+            )
+            .await;
+        let _ = lanes.done.send(prepared.repo);
+    }
+
+    /// Una ejecución que no llega a planificarse antes de pedir su grupo.
+    async fn fail_unplanned(&self, prepared: Prepared, reason: &str, lanes: &Lanes<'_>) {
+        let repo = prepared.repo;
+        report_unplanned(
+            &prepared.checks,
+            &prepared.run.workflow,
+            prepared.history,
+            &prepared.prefix,
+            reason,
+        )
+        .await;
+        let _ = lanes.done.send(repo);
+    }
+
+    /// Una ejecución entera: planificador y jobs, con sus checks y su historial.
+    async fn execute(&self, prepared: Prepared, mut cancel: watch::Receiver<bool>) {
+        let Prepared {
+            workflow,
+            run,
+            installation,
+            from_fork,
+            history,
+            checks,
+            prefix,
+            ..
+        } = prepared;
+        let repository = run.repository.clone();
+        let name = repository
+            .split_once('/')
+            .map_or(repository.as_str(), |(_, name)| name);
         // ADR 0011: el código de un fork podría envenenar la caché que luego usa `main`.
         let dep_cache = if from_fork {
             None
@@ -928,20 +1139,8 @@ impl<'a> Runner<'a> {
         ) {
             Ok(scheduler) => scheduler,
             Err(problem) => {
-                // Sin plan no hay jobs: un check con el nombre del workflow cuenta por qué.
                 let reason = problem.to_string();
-                println!("{prefix}cannot plan the workflow: {reason}");
-                checks
-                    .completed(
-                        UnitId(0),
-                        &run.workflow,
-                        check_conclusion(lcr_exec::JobConclusion::Failure),
-                        &not_run_output(lcr_exec::JobConclusion::Failure, &reason),
-                    )
-                    .await;
-                if let Some(history) = history {
-                    history.complete();
-                }
+                report_unplanned(&checks, &run.workflow, history, &prefix, &reason).await;
                 return;
             }
         };
@@ -1018,6 +1217,59 @@ impl<'a> Runner<'a> {
             eprintln!("warning: {problem}");
         }
     }
+}
+
+/// Sin plan no hay jobs: un check con el nombre del workflow cuenta por qué y la ejecución queda
+/// fallida.
+async fn report_unplanned(
+    checks: &CheckReporter,
+    workflow: &str,
+    history: Option<History>,
+    prefix: &str,
+    reason: &str,
+) {
+    println!("{prefix}cannot plan the workflow: {reason}");
+    let failure = lcr_exec::JobConclusion::Failure;
+    checks
+        .completed(
+            UnitId(0),
+            workflow,
+            check_conclusion(failure),
+            &not_run_output(failure, reason),
+        )
+        .await;
+    if let Some(history) = history {
+        history.complete();
+    }
+}
+
+/// Una ejecución apuntada en el historial, con su id y sus checks, que aún no ha arrancado.
+struct Prepared {
+    /// Índice del repo en la lista de vigilados, para avisar al acabar.
+    repo: usize,
+    workflow: Box<Workflow>,
+    run: RunInfo,
+    installation: Installation,
+    from_fork: bool,
+    history: Option<History>,
+    checks: CheckReporter,
+    /// `owner/repo#id ` para las líneas del log del demonio.
+    prefix: String,
+}
+
+/// Las ejecuciones del demonio según por dónde van.
+struct Lanes<'s> {
+    /// Las que corren; cada una devuelve su repo y su número de lanzamiento.
+    running: FuturesUnordered<LocalBoxFuture<'s, (usize, u64)>>,
+    /// Por número de lanzamiento, el id en el historial (sin historial no hay) y el aviso de
+    /// cancelar de cada una que corre.
+    cancels: HashMap<u64, (Option<RunId>, watch::Sender<bool>)>,
+    launched: u64,
+    /// Las que esperan su turno en un grupo de `concurrency`.
+    waiting: HashMap<RunId, Prepared>,
+    /// El demonio se está parando: no arranca nada más.
+    stopping: bool,
+    done: mpsc::UnboundedSender<usize>,
 }
 
 fn seconds_now() -> u64 {
