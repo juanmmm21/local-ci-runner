@@ -66,6 +66,13 @@ impl History {
         self.run
     }
 
+    /// Guarda con qué se lanzó la ejecución, para poder repetirla (ADR 0018).
+    pub fn save_seed(&self, seed: &str) {
+        if let Err(error) = self.store.save_run_seed(self.run, seed) {
+            eprintln!("warning: this run cannot be re-run from GitHub: {error}");
+        }
+    }
+
     /// Apunta un job en cola. `None` si no se puede: ese job se queda fuera del historial.
     pub fn add_job(&self, job: &NewJob) -> Option<JobId> {
         match self.store.add_job(self.run, job) {
