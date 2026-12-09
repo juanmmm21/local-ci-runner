@@ -7,6 +7,7 @@ mod history;
 mod job_groups;
 mod run;
 mod size;
+mod stop;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -121,7 +122,8 @@ enum Command {
     ///
     /// The first look at a repository only takes a snapshot; from then on every push and pull
     /// request is checked against the `on:` filters of the workflows in its commit, and the
-    /// ones that pass run in Docker. Stop it with Ctrl-C.
+    /// ones that pass run in Docker. Stop it with Ctrl-C or SIGTERM: running jobs are
+    /// cancelled and their checks closed; a second signal quits at once.
     Daemon {
         /// Configuration file.
         #[arg(long, value_name = "PATH")]

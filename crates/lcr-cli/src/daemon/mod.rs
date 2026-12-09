@@ -213,6 +213,7 @@ pub fn run(args: &DaemonArgs) -> Result<(), String> {
 }
 
 async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), String> {
+    let signals = crate::stop::StopSignals::listen()?;
     let pem = crate::github::read_key(&config.app_key)?;
     let credentials = AppCredentials::from_pem(config.app_id.to_string(), &pem)
         .map_err(|problem| problem.to_string())?;
@@ -294,17 +295,16 @@ async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), Strin
     };
     let (cancel_tx, cancel) = watch::channel(false);
     let dry_run = args.dry_run;
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            if !dry_run {
-                eprintln!("\nstopping: running jobs are cancelled (Ctrl+C again to quit now)");
-            }
-            let _ = cancel_tx.send(true);
-            if tokio::signal::ctrl_c().await.is_ok() {
-                // Los contenedores que queden los borra `remove_orphans` al arrancar otra vez.
-                std::process::exit(130);
-            }
+    crate::stop::on_stop(signals, move |signal| {
+        if dry_run {
+            eprintln!("\n{signal}: stopping");
+        } else {
+            eprintln!(
+                "\n{signal}: stopping; running jobs are cancelled and waiting runs closed ({})",
+                signal.again_hint()
+            );
         }
+        let _ = cancel_tx.send(true);
     });
 
     let (requests_tx, requests_rx) = mpsc::unbounded_channel();

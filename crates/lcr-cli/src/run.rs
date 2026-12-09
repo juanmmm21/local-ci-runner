@@ -71,6 +71,7 @@ pub fn run(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
 }
 
 async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
+    let signals = crate::stop::StopSignals::listen()?;
     let mut image_map = ImageMap::github_hosted();
     for spec in &args.images {
         image_map
@@ -141,17 +142,12 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         .and_then(|_| dependency_cache(&run.repository, marks.clone()));
 
     let (cancel_tx, mut cancel) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!(
-                "\ncancelling: steps and jobs with always() or cancelled() still run (Ctrl+C again to quit now)"
-            );
-            let _ = cancel_tx.send(true);
-            if tokio::signal::ctrl_c().await.is_ok() {
-                // Los contenedores que queden los borra `remove_orphans` en la siguiente ejecución.
-                std::process::exit(130);
-            }
-        }
+    crate::stop::on_stop(signals, move |signal| {
+        eprintln!(
+            "\n{signal}: cancelling; steps and jobs with always() or cancelled() still run ({})",
+            signal.again_hint()
+        );
+        let _ = cancel_tx.send(true);
     });
 
     let shared = Shared {
