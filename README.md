@@ -102,6 +102,7 @@ local-ci-runner/
 │   │   ├── src/schema.rs         versioned migrations
 │   │   ├── src/snapshots.rs      each repository's poll snapshot, kept across restarts
 │   │   ├── src/store.rs          runs and jobs with their state transitions, recovery after a crash
+│   │   ├── src/listing.rs        read-only access, filtered run listing and recent totals for `lcr status`
 │   │   ├── src/recorder.rs       live recording of steps and log lines from the job loop
 │   │   └── src/model.rs          ids, statuses and GitHub's rule for a run's conclusion
 │   ├── lcr-github/               GitHub App authentication and repository polling
@@ -118,6 +119,7 @@ local-ci-runner/
 │   └── lcr-cli/                  the `lcr` binary
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
 │       ├── src/history.rs        saves each run in the history database
+│       ├── src/status.rs         `lcr status`: the history as a table, one run in detail, saved logs
 │       ├── src/execute.rs        the run engine shared by `lcr run` and `lcr daemon`: scheduler, jobs, checks, live log
 │       ├── src/checks.rs         each job's log and result as its check run
 │       ├── src/job_groups.rs     job-level concurrency groups shared between the daemon's runs
@@ -410,6 +412,45 @@ next:
 ```
 
 Run it from the binary that `cargo install` put in `~/.cargo/bin`: one under `target/` changes with every build and disappears with `cargo clean`, and `install` warns about it. `systemctl --user stop lcr` sends SIGTERM, which the daemon handles like Ctrl+C: on this repository's CI, stopped half-way through its job, the service was down in about two seconds, the job's check on GitHub ended as cancelled and no container was left. systemd waits up to two minutes for cleanup steps before killing it, and only the daemon gets that SIGTERM (`KillMode=mixed`). Any container left after a kill is removed on the next start. Since the snapshot was not saved, the change that was cut short runs again and gets a new check. The unit restarts the daemon 30 seconds after a failure, for example when Docker is not up yet at login. It has no ordering on `docker.service`, because a user manager cannot see system units.
+
+### Check the history
+
+Everything `lcr run` and the daemon run is kept in the history database, so `lcr status` answers "what has the runner been doing?" without reading the journal. It opens the database read-only, which makes it safe to use while the daemon is writing to it:
+
+```console
+$ lcr status
+nothing running · last 24 h: 1 success
+run  result     repository                 workflow  event  ref   commit   took    started
+#3   ✓ success  juanmmm21/local-ci-runner  CI        push   main  6588bc2  28s     1 h ago
+#2   ✓ success  juanmmm21/local-ci-runner  CI        push   main  eb43c13  26s     yesterday
+#1   ✓ success  juanmmm21/local-ci-runner  CI        push   main  eb43c13  1m 08s  yesterday
+```
+
+The header counts what is queued or running now and how the last day's runs ended. `--repo NAME` (with or without the owner) and `--failed` narrow the list, and `-n` sets its length. Give a run number to see where it went wrong: every job with its steps and times, error annotations under the step that raised them, what was not supported and why, and whether the daemon started it (with the attempt, so re-runs show up) or someone ran `lcr run`. Here, a small demo workflow, run with its own history, whose second matrix leg fails:
+
+```console
+$ lcr status 1 --state-db demo.db
+run #1  ✗ failure
+  repository  local/lcr-status-demo
+  workflow    Demo  (.github/workflows/ci.yml)
+  event       push on refs/heads/master
+  commit      029b9754813f18fafdb2f6e201ca3ffd7cf3a036
+  started by  lcr run
+  queued      2026-12-09 20:42 UTC (just now)
+  took        820ms
+
+jobs
+  ✓ build  [ubuntu-latest]  441ms
+      ✓ Run echo "compiling"  64ms
+  ✓ test (3.11)  [ubuntu-latest]  336ms
+      ✓ Tests  68ms
+  ✗ test (3.12) (failure)  [ubuntu-latest]  347ms
+      ✗ Tests  67ms
+          error: expected 3, got 4 (src/app.py:12)
+          error: process completed with exit code 1
+```
+
+`lcr status 1 --log` prints the saved log of the failed jobs (all of them if none failed), and `--job` picks one by its check name or its key under `jobs:`. Colours are only used on a terminal and never with `NO_COLOR` set. Times are shown in UTC, since lcr carries no time-zone database.
 
 ## Programmatic use
 
