@@ -79,6 +79,8 @@ pub enum DropReason {
     NoAppEquivalent,
     /// La instalación de la App no tiene tanto; `granted` es lo que se queda.
     NotGrantedToApp { requested: Access, granted: Access },
+    /// Pedía escritura, pero el job es de un pull request de un fork: se queda en lectura.
+    ForkReadOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +109,10 @@ impl std::fmt::Display for DroppedPermission {
                 requested.as_str(),
                 granted.as_str()
             ),
+            DropReason::ForkReadOnly => write!(
+                formatter,
+                "`{scope}: write` lowered to `read`: pull requests from forks get a read-only token"
+            ),
         }
     }
 }
@@ -130,6 +136,21 @@ impl JobTokenPermissions {
             .collect();
         body.insert("metadata".to_owned(), "read".to_owned());
         body
+    }
+
+    /// Deja todo en lectura, como el `GITHUB_TOKEN` que GitHub da a los pull requests que
+    /// vienen de un fork: el código lo ha escrito alguien de fuera y no debe poder escribir en el
+    /// repo. Cada permiso rebajado queda en `dropped` para contarlo en el check.
+    pub fn restrict_to_read(&mut self) {
+        for (name, access) in &mut self.granted {
+            if *access == Access::Write {
+                *access = Access::Read;
+                self.dropped.push(DroppedPermission {
+                    scope: name.replace('_', "-"),
+                    reason: DropReason::ForkReadOnly,
+                });
+            }
+        }
     }
 }
 
@@ -351,6 +372,22 @@ mod tests {
         assert_eq!(
             result.request_body(),
             installation(&[("metadata", "read"), ("pages", "write")])
+        );
+    }
+
+    #[test]
+    fn a_fork_keeps_only_read_access() {
+        let job = scoped(&[("checks", "write"), ("actions", "read")]);
+        let mut result = job_token_permissions(None, Some(&job), &usual_app());
+        result.restrict_to_read();
+        assert_eq!(
+            result.granted,
+            granted(&[("actions", Access::Read), ("checks", Access::Read)])
+        );
+        assert_eq!(result.dropped.len(), 1);
+        assert_eq!(
+            result.dropped[0].to_string(),
+            "`checks: write` lowered to `read`: pull requests from forks get a read-only token"
         );
     }
 }
