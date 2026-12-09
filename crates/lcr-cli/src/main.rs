@@ -1,6 +1,7 @@
 mod checkout;
 mod checks;
 mod daemon;
+mod execute;
 mod github;
 mod history;
 mod run;

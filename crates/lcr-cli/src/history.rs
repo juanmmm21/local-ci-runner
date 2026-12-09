@@ -46,12 +46,24 @@ impl History {
                 "marked {interrupted} job(s) as failed: an earlier lcr stopped while running them"
             );
         }
+        Self::create(store, path, run)
+    }
+
+    /// Apunta la ejecución en una base de datos ya abierta, sin recuperar nada: el demonio lo
+    /// hace una vez al arrancar, no en cada ejecución.
+    pub fn create(store: Store, path: PathBuf, run: &NewRun) -> Result<Self, QueueError> {
         let id = store.create_run(run)?;
         Ok(Self {
             store,
             path,
             run: id,
         })
+    }
+
+    /// El id de la ejecución en la base de datos. El demonio lo usa como `github.run_id` y en el
+    /// `external_id` de los checks: así un «Re-run» de GitHub lleva a la ejecución guardada.
+    pub fn run_id(&self) -> RunId {
+        self.run
     }
 
     /// Apunta un job en cola. `None` si no se puede: ese job se queda fuera del historial.

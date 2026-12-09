@@ -27,7 +27,7 @@ pub struct CheckTarget {
 
 pub struct CheckReporter {
     app: Arc<GithubApp>,
-    tokens: InstallationTokens,
+    tokens: Arc<InstallationTokens>,
     installation_id: u64,
     owner: String,
     repo: String,
@@ -35,6 +35,17 @@ pub struct CheckReporter {
     workflow_path: String,
     run_id: u64,
     checks: Mutex<HashMap<UnitId, CheckRunRef>>,
+}
+
+/// Dónde se cuelgan los checks: el commit de un repo y la instalación de la App que escribe.
+pub struct CheckSite {
+    pub app: Arc<GithubApp>,
+    pub tokens: Arc<InstallationTokens>,
+    pub installation_id: u64,
+    pub owner: String,
+    pub repo: String,
+    /// En un pull request, la punta de su rama: ahí es donde GitHub enseña los checks.
+    pub head_sha: String,
 }
 
 /// Lo que va saliendo de un job, para su check.
@@ -45,6 +56,11 @@ pub struct JobLog {
 }
 
 impl JobLog {
+    /// Una nota del runner que no sale de `run_job` (permisos rebajados del token...).
+    pub fn note(&mut self, text: &str) {
+        self.lines.push(format!("[lcr] {text}"));
+    }
+
     pub fn record(&mut self, event: &JobEvent<'_>) {
         match event {
             JobEvent::StepStarted { name, .. } => self.lines.push(format!("── {name}")),
@@ -254,17 +270,34 @@ impl CheckReporter {
             .to_string_lossy()
             .trim_start_matches("./")
             .to_owned();
-        Ok(Self {
-            tokens: InstallationTokens::new(app.clone()),
-            app,
-            installation_id: installation.id,
-            owner: owner.to_owned(),
-            repo: repo.to_owned(),
-            head_sha: run.sha.clone(),
+        let tokens = Arc::new(InstallationTokens::new(app.clone()));
+        Ok(Self::new(
+            CheckSite {
+                app,
+                tokens,
+                installation_id: installation.id,
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                head_sha: run.sha.clone(),
+            },
             workflow_path,
-            run_id: run.run_id,
+            run.run_id,
+        ))
+    }
+
+    /// Para el demonio, que ya tiene la App y su instalación y no corre sobre un checkout.
+    pub fn new(site: CheckSite, workflow_path: String, run_id: u64) -> Self {
+        Self {
+            app: site.app,
+            tokens: site.tokens,
+            installation_id: site.installation_id,
+            owner: site.owner,
+            repo: site.repo,
+            head_sha: site.head_sha,
+            workflow_path,
+            run_id,
             checks: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     pub fn commit_url(&self) -> String {
