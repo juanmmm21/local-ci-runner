@@ -7,6 +7,7 @@ mod history;
 mod job_groups;
 mod run;
 mod size;
+mod status;
 mod stop;
 
 use std::path::{Path, PathBuf};
@@ -137,6 +138,42 @@ enum Command {
         /// Only say what would run; nothing is run and no check is created.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Show what lcr has run, from its history: the latest runs, or one run with its jobs and
+    /// steps (and with --log, the saved log of its failed jobs).
+    ///
+    /// It reads the same database `lcr run` and `lcr daemon` write, without changing it, so it
+    /// is safe to use while the daemon runs.
+    Status {
+        /// Run to show in detail (the number in the `run` column).
+        #[arg(value_name = "RUN")]
+        run: Option<i64>,
+        /// Only runs of this repository (`owner/name`, or just `name`).
+        #[arg(long, value_name = "REPO", conflicts_with = "run")]
+        repo: Option<String>,
+        /// Only runs that failed.
+        #[arg(long, conflicts_with = "run")]
+        failed: bool,
+        /// How many runs to list.
+        #[arg(
+            long,
+            short = 'n',
+            value_name = "N",
+            default_value_t = 20,
+            conflicts_with = "run",
+            value_parser = clap::value_parser!(u32).range(1..=1000)
+        )]
+        limit: u32,
+        /// Print the saved log of the run's failed jobs (of all its jobs if none failed, or of
+        /// the one given with --job).
+        #[arg(long, requires = "run")]
+        log: bool,
+        /// Only this job of the run: its check name (`test (3.12)`) or its key under `jobs:`.
+        #[arg(long, value_name = "JOB", requires = "run")]
+        job: Option<String>,
+        /// History database to read instead of `$XDG_STATE_HOME/lcr/lcr.db`.
+        #[arg(long, value_name = "PATH")]
+        state_db: Option<PathBuf>,
     },
     /// Talk to GitHub as the GitHub App.
     Github {
@@ -287,6 +324,23 @@ fn main() -> ExitCode {
             config: config.unwrap_or_else(daemon::default_config_path),
             once,
             dry_run,
+        }),
+        Command::Status {
+            run,
+            repo,
+            failed,
+            limit,
+            log,
+            job,
+            state_db,
+        } => status::status(&status::StatusArgs {
+            run,
+            repository: repo,
+            failed_only: failed,
+            limit,
+            log,
+            job,
+            state_db,
         }),
         Command::Github {
             command:
