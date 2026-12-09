@@ -122,9 +122,10 @@ local-ci-runner/
 │       ├── src/checks.rs         each job's log and result as its check run
 │       ├── src/job_groups.rs     job-level concurrency groups shared between the daemon's runs
 │       ├── src/github.rs         `lcr github check` and `lcr github reruns`
-│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, running them and repeating re-runs
+│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, running them, repeating re-runs and its systemd unit
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
-│       └── src/run.rs            `lcr run`: a workflow on the local checkout, with Ctrl+C
+│       ├── src/stop.rs           Ctrl+C and SIGTERM: the first cancels cleanly, the second quits
+│       └── src/run.rs            `lcr run`: a workflow on the local checkout
 ├── docs/decisions/               architecture decision records
 ├── examples/daemon.toml          every daemon setting, kept valid by a test
 └── tests/fixtures/               real workflows and action manifests from public repositories
@@ -358,7 +359,7 @@ you/your-repo#1 rust |   ✓ success in 32.0s
 you/your-repo#1 success (success 1)
 ```
 
-Unlike `lcr run`, each job starts from an empty workspace, as on GitHub, and its own `actions/checkout` downloads the code with the job's `GITHUB_TOKEN`. Pull requests run on GitHub's test merge commit (`refs/pull/<n>/merge`) and their checks show up on the head of the branch. Several runs go at once, and `max-jobs` caps the jobs of all of them together. Pull requests from forks get a read-only token and no dependency cache. A repository's snapshot is only saved once every run its changes started has finished, so a daemon stopped half-way runs those changes again when it comes back, and a change it cannot handle yet (a pull request whose merge commit GitHub is still preparing, or GitHub being unreachable) is retried on the next poll. Ctrl+C cancels the running jobs, letting their `always()` steps run, and a second Ctrl+C quits at once.
+Unlike `lcr run`, each job starts from an empty workspace, as on GitHub, and its own `actions/checkout` downloads the code with the job's `GITHUB_TOKEN`. Pull requests run on GitHub's test merge commit (`refs/pull/<n>/merge`) and their checks show up on the head of the branch. Several runs go at once, and `max-jobs` caps the jobs of all of them together. Pull requests from forks get a read-only token and no dependency cache. A repository's snapshot is only saved once every run its changes started has finished, so a daemon stopped half-way runs those changes again when it comes back, and a change it cannot handle yet (a pull request whose merge commit GitHub is still preparing, or GitHub being unreachable) is retried on the next poll. Ctrl+C or SIGTERM cancels the running jobs, letting their `always()` steps run, closes their checks as cancelled and closes the runs still waiting for a concurrency group; a second signal quits at once.
 
 The **Re-run** buttons of its checks work too. For a week after a run, the daemon keeps polling the app's check suite on its commit (a free `304` while nothing changes, and it picks those commits up again after a restart), and when a re-run is asked for it repeats every `lcr` run on that commit from the state database: the workflow as it was at that commit, the same event payload, and `github.run_attempt` one higher. A pull request from a fork is still treated as one when it runs again.
 
@@ -392,6 +393,23 @@ you/another-repo: push to refs/heads/main (00c8a70)
 ```
 
 A dry run never marks a change as handled, so the same changes are still there for a later run. Configuration mistakes name the field, such as `repo[1].workflows[0]`, and unknown keys are errors rather than silently ignored.
+
+### Run it as a service
+
+`lcr daemon install` writes a systemd user unit, `~/.config/systemd/user/lcr.service`, that runs the installed `lcr` with your configuration. It refuses a configuration that does not load, so a broken file shows up now rather than in the journal, and it never replaces a unit that differs from the one it would write unless asked with `--force`. It only writes the file; enabling it is up to you, since from then on the daemon reports checks on your repositories:
+
+```console
+$ lcr daemon install
+wrote /home/you/.config/systemd/user/lcr.service
+it runs `/home/you/.cargo/bin/lcr` on 2 repositories
+next:
+  systemctl --user daemon-reload
+  systemctl --user enable --now lcr.service
+  loginctl enable-linger "$USER"   # keep it running without an open session
+  journalctl --user -u lcr.service -f
+```
+
+Run it from the binary that `cargo install` put in `~/.cargo/bin`: one under `target/` changes with every build and disappears with `cargo clean`, and `install` warns about it. `systemctl --user stop lcr` sends SIGTERM, which the daemon handles like Ctrl+C: on this repository's CI, stopped half-way through its job, the service was down in about two seconds, the job's check on GitHub ended as cancelled and no container was left. systemd waits up to two minutes for cleanup steps before killing it, and only the daemon gets that SIGTERM (`KillMode=mixed`). Any container left after a kill is removed on the next start. Since the snapshot was not saved, the change that was cut short runs again and gets a new check. The unit restarts the daemon 30 seconds after a failure, for example when Docker is not up yet at login. It has no ordering on `docker.service`, because a user manager cannot see system units.
 
 ## Programmatic use
 
