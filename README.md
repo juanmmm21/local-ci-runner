@@ -124,7 +124,7 @@ local-ci-runner/
 │       ├── src/checks.rs         each job's log and result as its check run
 │       ├── src/job_groups.rs     job-level concurrency groups shared between the daemon's runs
 │       ├── src/github.rs         `lcr github check` and `lcr github reruns`
-│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, running them, repeating re-runs and its systemd unit
+│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, running them, repeating re-runs, failure notices and its systemd unit
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
 │       ├── src/stop.rs           Ctrl+C and SIGTERM: the first cancels cleanly, the second quits
 │       └── src/run.rs            `lcr run`: a workflow on the local checkout
@@ -412,6 +412,52 @@ next:
 ```
 
 Run it from the binary that `cargo install` put in `~/.cargo/bin`: one under `target/` changes with every build and disappears with `cargo clean`, and `install` warns about it. `systemctl --user stop lcr` sends SIGTERM, which the daemon handles like Ctrl+C: on this repository's CI, stopped half-way through its job, the service was down in about two seconds, the job's check on GitHub ended as cancelled and no container was left. systemd waits up to two minutes for cleanup steps before killing it, and only the daemon gets that SIGTERM (`KillMode=mixed`). Any container left after a kill is removed on the next start. Since the snapshot was not saved, the change that was cut short runs again and gets a new check. The unit restarts the daemon 30 seconds after a failure, for example when Docker is not up yet at login. It has no ordering on `docker.service`, because a user manager cannot see system units.
+
+### Get told when a run fails
+
+Give the daemon a command in a `[notify]` table and it runs it whenever a run fails or times out, including a workflow that could not even be planned. Cancelled runs do not count. The command gets a JSON notice on its standard input, so it can send it on however you like: a chat bot, a desktop notification, an email. lcr knows nothing about any of them:
+
+```toml
+[notify]
+command = ["/usr/local/bin/ci-alert", "--from", "lcr"]   # no shell; the first item is the program
+timeout = 30                                              # seconds before it is stopped
+```
+
+The notice comes from the history, like `lcr status`: the jobs that broke the run (failures allowed by `continue-on-error` are left out), the first step that failed in each, and up to five of its errors, already masked:
+
+```json
+{
+  "version": 1,
+  "event": "run_failed",
+  "run": 1,
+  "repository": "you/demo",
+  "workflow": "Demo",
+  "workflow_path": ".github/workflows/ci.yml",
+  "event_name": "push",
+  "git_ref": "refs/heads/master",
+  "branch": "master",
+  "sha": "444de014b4e7c586234bda857e8d0037f2befba3",
+  "conclusion": "failure",
+  "attempt": null,
+  "from_fork": false,
+  "checks_url": "https://github.com/you/demo/commit/444de014b4e7c586234bda857e8d0037f2befba3/checks",
+  "reason": null,
+  "jobs": [
+    {
+      "name": "test",
+      "conclusion": "failure",
+      "step": "Tests",
+      "errors": [
+        "error: expected 3, got 4 (src/app.py:12)",
+        "error: process completed with exit code 1"
+      ]
+    }
+  ],
+  "status_command": "lcr status 1"
+}
+```
+
+`branch` reads `#7` for a pull request, `attempt` counts the daemon's re-runs (it is `null` for a run started with `lcr run`, as here), `reason` explains a run with no jobs, and `version` changes only if a field changes in a way that would break a reader. The daemon waits for the command in a separate thread, up to its timeout, so the outcome lands in the journal; a notice that fails is logged and never touches the run or its checks. `lcr daemon notify RUN` sends the notice of a saved failed run, which is the easy way to try a new command, and `--print` only shows the JSON.
 
 ### Check the history
 
