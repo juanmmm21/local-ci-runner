@@ -25,6 +25,9 @@ pub enum QueueError {
         found: u32,
         supported: u32,
     },
+    /// Existe el fichero pero no tiene el esquema de lcr (vacío o de otro programa).
+    #[error("{} is not an lcr state database", path.display())]
+    NotADatabase { path: PathBuf },
     #[error("state database error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("run {0} does not exist")]

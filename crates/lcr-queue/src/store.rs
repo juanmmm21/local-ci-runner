@@ -75,10 +75,14 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(Duration::from_secs(10))?;
         schema::migrate(&mut conn, path)?;
-        Ok(Self {
+        Ok(Self::from_connection(conn))
+    }
+
+    pub(crate) fn from_connection(conn: Connection) -> Self {
+        Self {
             conn,
             pid: std::process::id(),
-        })
+        }
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -533,13 +537,13 @@ fn optional<T>(
     value.as_deref().map(parse).transpose()
 }
 
-const RUN_COLUMNS: &str =
+pub(crate) const RUN_COLUMNS: &str =
     "SELECT id, repository, workflow_path, workflow_name, event, git_ref, sha,
                                   status, conclusion, owner_pid, created_at, started_at,
                                   completed_at
                            FROM runs";
 
-struct RawRun {
+pub(crate) struct RawRun {
     id: i64,
     repository: String,
     workflow_path: String,
@@ -556,7 +560,7 @@ struct RawRun {
 }
 
 impl RawRun {
-    fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
             repository: row.get(1)?,
@@ -574,7 +578,7 @@ impl RawRun {
         })
     }
 
-    fn into_run(self) -> Result<StoredRun, QueueError> {
+    pub(crate) fn into_run(self) -> Result<StoredRun, QueueError> {
         Ok(StoredRun {
             id: RunId(self.id),
             repository: self.repository,

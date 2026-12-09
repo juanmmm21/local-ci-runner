@@ -6,7 +6,7 @@ use lcr_exec::{
     OutputStream, StepConclusion, StepPhase, StepResult,
 };
 
-use crate::{NewJob, NewRun, QueueError, SCHEMA_VERSION, Status, Store};
+use crate::{NewJob, NewRun, QueueError, RunQuery, SCHEMA_VERSION, Status, Store};
 
 /// PID que no puede existir (Linux no pasa de 2^22).
 const DEAD_PID: u32 = 0x7fff_fff0;
@@ -382,6 +382,152 @@ fn a_newer_schema_is_refused() -> Result<(), QueueError> {
         Store::open(&path),
         Err(QueueError::NewerSchema { found, supported, .. })
             if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION
+    ));
+    Ok(())
+}
+
+/// Una ejecución de `repository` cerrada con un único job que acaba en `conclusion`.
+fn closed_run(
+    store: &Store,
+    repository: &str,
+    conclusion: JobConclusion,
+) -> Result<crate::RunId, QueueError> {
+    let run = store.create_run(&NewRun {
+        repository: repository.to_owned(),
+        ..new_run(false)
+    })?;
+    let job = store.add_job(run, &new_job("build"))?;
+    store.complete_unstarted_job(job, conclusion, None)?;
+    store.complete_run(run)?;
+    Ok(run)
+}
+
+#[test]
+fn runs_are_listed_newest_first_with_filters() -> Result<(), QueueError> {
+    let store = Store::open_in_memory()?;
+    let first = closed_run(&store, "juanmmm21/infraping", JobConclusion::Success)?;
+    let second = closed_run(&store, "juanmmm21/rvscope", JobConclusion::Failure)?;
+    let third = closed_run(&store, "juanmmm21/infraping", JobConclusion::TimedOut)?;
+    let open = store.create_run(&new_run(false))?;
+
+    let ids = |query: &RunQuery| -> Result<Vec<_>, QueueError> {
+        Ok(store.runs(query)?.into_iter().map(|run| run.id).collect())
+    };
+    let all = RunQuery {
+        repository: None,
+        failed_only: false,
+        limit: 10,
+    };
+    assert_eq!(ids(&all)?, vec![open, third, second, first]);
+    assert_eq!(
+        ids(&RunQuery {
+            limit: 2,
+            ..all.clone()
+        })?,
+        vec![open, third]
+    );
+
+    // Sin distinguir mayúsculas y con o sin dueño, pero nunca por un trozo del nombre.
+    for repository in ["JuanMMM21/InfraPing", "infraping", "INFRAPING"] {
+        let query = RunQuery {
+            repository: Some(repository.to_owned()),
+            ..all.clone()
+        };
+        assert_eq!(ids(&query)?, vec![open, third, first], "{repository}");
+    }
+    for repository in ["ping", "juanmmm21", "other/infraping"] {
+        let query = RunQuery {
+            repository: Some(repository.to_owned()),
+            ..all.clone()
+        };
+        assert!(ids(&query)?.is_empty(), "{repository}");
+    }
+
+    let failed = RunQuery {
+        failed_only: true,
+        ..all.clone()
+    };
+    assert_eq!(ids(&failed)?, vec![third, second]);
+    Ok(())
+}
+
+#[test]
+fn the_tally_counts_open_runs_and_recent_conclusions() -> Result<(), QueueError> {
+    let store = Store::open_in_memory()?;
+    closed_run(&store, "juanmmm21/a", JobConclusion::Success)?;
+    closed_run(&store, "juanmmm21/b", JobConclusion::Success)?;
+    closed_run(&store, "juanmmm21/c", JobConclusion::Failure)?;
+    store.create_run(&new_run(false))?;
+    let running = store.create_run(&new_run(false))?;
+    let job = store.add_job(running, &new_job("build"))?;
+    let _recorder = store.start_job(job)?;
+
+    let tally = store.run_tally(0)?;
+    assert_eq!(tally.queued, 1);
+    assert_eq!(tally.in_progress, 1);
+    assert_eq!(
+        tally.completed,
+        vec![(JobConclusion::Success, 2), (JobConclusion::Failure, 1)]
+    );
+
+    // Las cerradas antes del corte no cuentan; las abiertas, siempre.
+    let later = store.run_tally(i64::MAX)?;
+    assert_eq!((later.queued, later.in_progress), (1, 1));
+    assert!(later.completed.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_read_only_store_reads_without_writing() -> Result<(), QueueError> {
+    let dir = TempDir::new("read-only");
+    let path = dir.0.join("lcr.db");
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(QueueError::Open { .. })
+    ));
+    let run = {
+        let store = Store::open(&path)?;
+        closed_run(&store, "juanmmm21/infraping", JobConclusion::Success)?
+    };
+
+    let reader = Store::open_read_only(&path)?;
+    assert_eq!(reader.run(run)?.map(|found| found.id), Some(run));
+    assert!(matches!(
+        reader.create_run(&new_run(false)),
+        Err(QueueError::Sqlite(_))
+    ));
+
+    // A la vez que otro proceso escribe (WAL): el lector ve lo ya confirmado.
+    let writer = Store::open(&path)?;
+    let next = closed_run(&writer, "juanmmm21/rvscope", JobConclusion::Failure)?;
+    assert_eq!(reader.run(next)?.map(|found| found.id), Some(next));
+    Ok(())
+}
+
+#[test]
+fn a_read_only_store_refuses_what_is_not_its_database() -> Result<(), QueueError> {
+    let dir = TempDir::new("read-only-foreign");
+    let path = dir.0.join("lcr.db");
+    std::fs::create_dir_all(&dir.0).map_err(|source| QueueError::CreateDir {
+        path: dir.0.clone(),
+        source,
+    })?;
+    drop(rusqlite::Connection::open(&path)?);
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(QueueError::NotADatabase { .. })
+    ));
+
+    let path = dir.0.join("newer.db");
+    {
+        let store = Store::open(&path)?;
+        store
+            .conn()
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+    }
+    assert!(matches!(
+        Store::open_read_only(&path),
+        Err(QueueError::NewerSchema { .. })
     ));
     Ok(())
 }

@@ -9,6 +9,7 @@
 
 mod error;
 mod groups;
+mod listing;
 mod model;
 mod recorder;
 mod scheduler;
@@ -19,6 +20,7 @@ mod store;
 
 pub use error::QueueError;
 pub use groups::{Admission, Claim, GroupHolder, GroupSlot};
+pub use listing::{RunQuery, RunTally};
 pub use model::{
     JobId, NewJob, NewRun, Recovery, RunId, Status, StepId, StoredJob, StoredLogLine, StoredRun,
     StoredStep, conclude_run,
