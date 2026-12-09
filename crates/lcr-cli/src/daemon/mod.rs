@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod event;
+pub mod rerun;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,9 +20,9 @@ use lcr_exec::{ActionStore, Engine, RunInfo, UsageMarks};
 use lcr_github::{
     AccessToken, AppCredentials, DEFAULT_API_URL, GithubApp, GithubError, Installation,
     InstallationTokens, MergeCommit, PolledEvent, RepoEvent, RepoPoller, RepoSnapshot,
-    WorkflowFile,
+    RerunRequest, RerunWatcher, WorkflowFile,
 };
-use lcr_queue::{Limits, NewRun, Scheduler, Store, UnitId, default_path};
+use lcr_queue::{Limits, NewRun, RunId, Scheduler, Store, UnitId, default_path};
 use lcr_results::ResultsServer;
 use lcr_workflow::graph::job_stages;
 use lcr_workflow::{DispatchInputs, TriggerDecision, Workflow, parse_workflow, skip_instruction};
@@ -38,6 +39,7 @@ use crate::size::format_size;
 
 pub use config::{DaemonConfig, RepoConfig, default_config_path};
 use event::{EventSite, check_sha, event_run_info};
+use rerun::{RERUN_WINDOW_DAYS, RunSeed, rerun_info, runs_to_repeat};
 
 /// Vueltas que se reintenta un evento que no se pudo atender (commit de fusión aún sin calcular,
 /// GitHub caído) antes de darlo por perdido.
@@ -162,6 +164,8 @@ struct Watched {
     config: RepoConfig,
     installation: Installation,
     poller: RepoPoller,
+    /// Los commits con checks de lcr, por si alguien pide «Re-run» (ADR 0015).
+    reruns: RerunWatcher,
     retry: Vec<Pending>,
     /// Ejecuciones lanzadas por eventos de este repo que aún no han terminado.
     in_flight: usize,
@@ -248,10 +252,13 @@ async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), Strin
                 repo.full_name()
             ),
         }
+        let mut reruns = RerunWatcher::new(app.clone(), &repo.owner, &repo.name, config.app_id);
+        rewatch_recent_runs(&store, &repo.full_name(), &mut reruns);
         watched.push(Watched {
             config: repo.clone(),
             installation,
             poller,
+            reruns,
             retry: Vec::new(),
             in_flight: 0,
             unsaved: false,
@@ -397,6 +404,27 @@ fn save_if_settled(store: &Store, repo: &mut Watched) {
     }
 }
 
+/// Tras un reinicio, vuelve a vigilar los commits de las ejecuciones recientes: un «Re-run»
+/// pulsado mientras el demonio estaba parado también se ve.
+fn rewatch_recent_runs(store: &Store, repository: &str, reruns: &mut RerunWatcher) {
+    let since_secs = seconds_now().saturating_sub(RERUN_WINDOW_DAYS * 24 * 60 * 60);
+    let since_ms = i64::try_from(since_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let seeds = match store.run_seeds_since(repository, since_ms) {
+        Ok(seeds) => seeds,
+        Err(problem) => {
+            eprintln!("{repository}: earlier runs cannot be re-run from GitHub: {problem}");
+            return;
+        }
+    };
+    for stored in seeds {
+        // Una semilla ilegible solo pierde su re-run; las demás siguen.
+        if let Ok(seed) = RunSeed::parse(&stored.seed) {
+            let since = u64::try_from(stored.created_at / 1000).unwrap_or(since_secs);
+            reruns.watch(&seed.check_sha, since);
+        }
+    }
+}
+
 fn load_snapshot(store: &Store, repository: &str) -> Result<Option<RepoSnapshot>, String> {
     let Some(text) = store
         .poll_snapshot(repository)
@@ -446,7 +474,146 @@ async fn poll_repo(watcher: &Watcher<'_>, index: usize, repo: &mut Watched) -> R
     for event in report.events {
         handle_event(watcher, index, repo, &token, event, 0).await;
     }
+    poll_reruns(watcher, index, repo, &token).await
+}
+
+/// Mira si alguien ha pedido «Re-run» en los commits con checks de lcr y repite sus ejecuciones.
+async fn poll_reruns(
+    watcher: &Watcher<'_>,
+    index: usize,
+    repo: &mut Watched,
+    token: &AccessToken,
+) -> Result<(), String> {
+    let window = RERUN_WINDOW_DAYS * 24 * 60 * 60;
+    repo.reruns
+        .expire_before(seconds_now().saturating_sub(window));
+    let report = match repo.reruns.poll(token).await {
+        Ok(report) => report,
+        Err(problem) => {
+            if matches!(problem, GithubError::Api { status: 401, .. }) {
+                watcher.tokens.forget(repo.installation.id).await;
+            }
+            return Err(format!("looking for re-runs failed: {problem}"));
+        }
+    };
+    for request in report.requests {
+        handle_rerun(watcher, index, repo, token, &request).await;
+    }
     Ok(())
+}
+
+/// Repite cada ejecución de lcr que tenía checks en el suite. La API no dice qué botón se
+/// pulsó, así que se repiten todas (ADR 0015).
+async fn handle_rerun(
+    watcher: &Watcher<'_>,
+    index: usize,
+    repo: &mut Watched,
+    token: &AccessToken,
+    request: &RerunRequest,
+) {
+    let name = repo.config.full_name();
+    println!("{name}: re-run requested on {}", short(&request.head_sha));
+    let run_ids = runs_to_repeat(request);
+    if run_ids.is_empty() {
+        println!("  none of its checks come from a run of lcr: nothing to re-run");
+    }
+    for run_id in run_ids {
+        match rerun_request(watcher, index, repo, token, run_id).await {
+            Ok(Some(request)) => {
+                let verb = if watcher.dry_run {
+                    "would re-run"
+                } else {
+                    "re-run      "
+                };
+                println!(
+                    "  {verb} {} — {} (run {run_id}, attempt {})",
+                    request.workflow_path, request.run.workflow, request.run.run_attempt
+                );
+                if watcher.dry_run {
+                    continue;
+                }
+                repo.reruns.watch(&request.head_sha, seconds_now());
+                if watcher.requests.send(request).is_ok() {
+                    repo.in_flight += 1;
+                }
+            }
+            Ok(None) => {}
+            // El suite ya se dio por entregado: hay que volver a pulsar el botón.
+            Err(reason) => println!("  cannot re-run run {run_id}: {reason}; press Re-run again"),
+        }
+    }
+}
+
+/// La ejecución que repite `run_id`, sacada del historial. `None` (y el motivo al log) si no se
+/// debe repetir.
+async fn rerun_request(
+    watcher: &Watcher<'_>,
+    index: usize,
+    repo: &Watched,
+    token: &AccessToken,
+    run_id: u64,
+) -> Result<Option<RunRequest>, String> {
+    let name = repo.config.full_name();
+    let id = RunId(i64::try_from(run_id).map_err(|_| "the run id is out of range".to_owned())?);
+    let Some(stored) = watcher
+        .store
+        .run(id)
+        .map_err(|problem| problem.to_string())?
+    else {
+        println!("  skip         run {run_id}: not in the history of this lcr");
+        return Ok(None);
+    };
+    if !stored.repository.eq_ignore_ascii_case(&name) {
+        println!(
+            "  skip         run {run_id}: it belongs to {}",
+            stored.repository
+        );
+        return Ok(None);
+    }
+    let Some(seed) = watcher
+        .store
+        .run_seed(id)
+        .map_err(|problem| problem.to_string())?
+    else {
+        println!("  skip         run {run_id}: it was not started by lcr daemon");
+        return Ok(None);
+    };
+    let seed = RunSeed::parse(&seed)?;
+    let file_name = stored
+        .workflow_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&stored.workflow_path);
+    if !repo.config.watches_workflow(file_name) {
+        println!(
+            "  skip         {}: no longer in the watched workflows",
+            stored.workflow_path
+        );
+        return Ok(None);
+    }
+    // El workflow tal como estaba en el commit que corrió, no el de hoy en la rama.
+    let files = watcher
+        .app
+        .workflow_files(token, &repo.config.owner, &repo.config.name, &stored.sha)
+        .await
+        .map_err(|problem| format!("cannot read its workflows: {problem}"))?;
+    let Some(file) = files.iter().find(|file| file.path == stored.workflow_path) else {
+        return Err(format!(
+            "{} is not in {} any more",
+            stored.workflow_path,
+            short(&stored.sha)
+        ));
+    };
+    let workflow = parse_workflow(&file.source).map_err(|problem| problem.to_string())?;
+    Ok(Some(RunRequest {
+        repo: index,
+        workflow: Box::new(workflow),
+        workflow_path: stored.workflow_path.clone(),
+        run: rerun_info(&stored, &seed),
+        head_sha: seed.check_sha.clone(),
+        installation: repo.installation.clone(),
+        from_fork: seed.from_fork,
+    }))
 }
 
 async fn handle_event(
@@ -534,6 +701,7 @@ async fn handle_event(
                     installation: repo.installation.clone(),
                     from_fork,
                 };
+                repo.reruns.watch(&request.head_sha, seconds_now());
                 if watcher.requests.send(request).is_ok() {
                     repo.in_flight += 1;
                 }
@@ -708,9 +876,20 @@ impl<'a> Runner<'a> {
             .and_then(|history| u64::try_from(history.run_id().0).ok())
             .unwrap_or_else(seconds_now);
         run.run_number = run.run_id;
+        if let Some(history) = &history {
+            match RunSeed::new(&run, &head_sha, from_fork).to_text() {
+                Ok(seed) => history.save_seed(&seed),
+                Err(problem) => eprintln!("warning: {problem}"),
+            }
+        }
         let prefix = format!("{repository}#{} ", run.run_id);
+        let attempt = if run.run_attempt > 1 {
+            format!(" (attempt {})", run.run_attempt)
+        } else {
+            String::new()
+        };
         println!(
-            "{prefix}{} on {}: checks on https://github.com/{repository}/commit/{head_sha}",
+            "{prefix}{} on {}{attempt}: checks on https://github.com/{repository}/commit/{head_sha}",
             run.workflow, run.git_ref
         );
         let checks = CheckReporter::new(
