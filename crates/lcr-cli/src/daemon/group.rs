@@ -69,3 +69,93 @@ pub fn run_holder(holder: GroupHolder) -> Option<i64> {
         GroupHolder::Job(_) => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use lcr_queue::{JobId, RunId};
+    use lcr_workflow::{ConcurrencyQueue, parse_workflow};
+    use serde_json::json;
+
+    use super::*;
+
+    fn run_on(git_ref: &str) -> RunInfo {
+        RunInfo {
+            repository: "juanmmm21/demo".into(),
+            sha: "a".repeat(40),
+            git_ref: git_ref.into(),
+            event_name: "push".into(),
+            event: json!({}),
+            actor: "juanmmm21".into(),
+            workflow: "CI".into(),
+            run_id: 7,
+            run_number: 7,
+            run_attempt: 1,
+            head_ref: None,
+            base_ref: None,
+            server_url: "https://github.com".into(),
+        }
+    }
+
+    fn workflow(concurrency: &str) -> Result<Workflow, String> {
+        parse_workflow(&format!(
+            "on: push\n{concurrency}jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n"
+        ))
+        .map_err(|problem| problem.to_string())
+    }
+
+    #[test]
+    fn the_group_is_evaluated_with_the_run_contexts() -> Result<(), String> {
+        let ci = workflow(
+            "concurrency:\n  group: ci-${{ github.ref }}\n  cancel-in-progress: ${{ github.event_name == 'push' }}\n",
+        )?;
+        let group = workflow_group(&ci, &run_on("refs/heads/main"))?;
+        assert_eq!(
+            group,
+            Some(ResolvedConcurrency {
+                group: "ci-refs/heads/main".into(),
+                cancel_in_progress: true,
+                queue: ConcurrencyQueue::Single,
+            })
+        );
+        let short = workflow("concurrency: deploy\n")?;
+        let group = workflow_group(&short, &run_on("refs/heads/main"))?;
+        assert_eq!(group.map(|group| group.cancel_in_progress), Some(false));
+        assert_eq!(workflow_group(&workflow("")?, &run_on("x"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_group_says_which_field_of_the_workflow() -> Result<(), String> {
+        let empty = workflow("concurrency:\n  group: ${{ github.head_ref }}\n")?;
+        let problem = workflow_group(&empty, &run_on("refs/heads/main")).err();
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|text| text.starts_with("concurrency.group: ")),
+            "{problem:?}"
+        );
+        let broken = workflow("concurrency:\n  group: ${{ fromJSON('{') }}\n")?;
+        let problem = workflow_group(&broken, &run_on("refs/heads/main")).err();
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|text| text.starts_with("concurrency.group: ")),
+            "{problem:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reasons_name_the_group_and_only_runs_are_handled_for_now() {
+        let group = ResolvedConcurrency {
+            group: "ci-refs/heads/main".into(),
+            cancel_in_progress: false,
+            queue: ConcurrencyQueue::Single,
+        };
+        assert!(displaced_reason(&group, 9).contains("run 9 is newer"));
+        assert!(rejected_reason(&group).contains("100 runs waiting"));
+        assert!(unclaimed_reason(&group, "disk I/O error").ends_with("disk I/O error"));
+        assert_eq!(run_holder(GroupHolder::Run(RunId(3))), Some(3));
+        assert_eq!(run_holder(GroupHolder::Job(JobId(3))), None);
+    }
+}
