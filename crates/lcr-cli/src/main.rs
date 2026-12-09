@@ -124,7 +124,10 @@ enum Command {
     /// request is checked against the `on:` filters of the workflows in its commit, and the
     /// ones that pass run in Docker. Stop it with Ctrl-C or SIGTERM: running jobs are
     /// cancelled and their checks closed; a second signal quits at once.
+    #[command(args_conflicts_with_subcommands = true)]
     Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCommand>,
         /// Configuration file.
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
@@ -139,6 +142,24 @@ enum Command {
     Github {
         #[command(subcommand)]
         command: GithubCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Write the systemd user unit (`~/.config/systemd/user/lcr.service`) that runs this lcr
+    /// binary as `lcr daemon --config PATH`. It only writes the file: enable it with
+    /// `systemctl --user enable --now lcr.service`.
+    Install {
+        /// Configuration file the service uses; it must already be valid.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// Folder for the unit (default: `$XDG_CONFIG_HOME/systemd/user`).
+        #[arg(long, value_name = "DIR")]
+        unit_dir: Option<PathBuf>,
+        /// Replace an existing unit that differs.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -245,6 +266,20 @@ fn main() -> ExitCode {
             )
         }),
         Command::Daemon {
+            action:
+                Some(DaemonCommand::Install {
+                    config,
+                    unit_dir,
+                    force,
+                }),
+            ..
+        } => daemon::unit::install(&daemon::unit::InstallArgs {
+            config: config.unwrap_or_else(daemon::default_config_path),
+            unit_dir,
+            force,
+        }),
+        Command::Daemon {
+            action: None,
             config,
             once,
             dry_run,

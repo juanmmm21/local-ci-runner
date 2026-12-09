@@ -11,6 +11,7 @@ pub mod config;
 pub mod event;
 pub mod group;
 pub mod rerun;
+pub mod unit;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

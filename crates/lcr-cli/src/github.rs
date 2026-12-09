@@ -33,12 +33,16 @@ pub struct CheckArgs {
 
 /// Ruta por defecto de la clave: `$XDG_CONFIG_HOME/lcr/github-app.private-key.pem`.
 pub fn default_key_path() -> PathBuf {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
+    config_home().join("lcr").join("github-app.private-key.pem")
+}
+
+/// `$XDG_CONFIG_HOME`, o `~/.config` si no está o no es absoluta (como pide la especificación XDG).
+pub fn config_home() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .unwrap_or_else(|| PathBuf::from(".config"));
-    config.join("lcr").join("github-app.private-key.pem")
+        .unwrap_or_else(|| PathBuf::from(".config"))
 }
 
 pub struct RerunsArgs {
