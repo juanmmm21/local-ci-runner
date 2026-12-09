@@ -1,46 +1,69 @@
-//! `lcr daemon`: vigila los repos de la configuración y decide qué workflows dispara cada
-//! cambio. Junta el sondeo con `ETag` (ADR 0013), los workflows leídos en el commit del evento
-//! (sin checkout, ADR 0008) y los filtros de `on:`.
+//! `lcr daemon`: vigila los repos de la configuración y corre los workflows que dispara cada
+//! cambio, con sus checks en GitHub. Junta el sondeo con `ETag` (ADR 0013), los workflows leídos
+//! en el commit del evento (sin checkout, ADR 0016), los filtros de `on:` y el motor de `lcr run`
+//! (ADR 0017).
 //!
-//! De momento solo en seco (`--dry-run`): dice qué lanzaría sin ejecutar nada. Por eso solo
-//! guarda la foto de un repo cuando el sondeo no trae eventos: así los cambios que ve en seco
-//! no se dan por atendidos y el demonio de verdad los lanzará.
+//! Dos tareas en el mismo hilo: una sondea los repos y pide ejecuciones, otra las corre (varias a
+//! la vez, con un límite de jobs para todas). La foto de un repo solo se guarda cuando todo lo que
+//! trajo su sondeo ha terminado: si el demonio se para a medias, al volver se lanza otra vez.
 
 pub mod config;
+pub mod event;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use lcr_exec::{ActionStore, Engine, RunInfo, UsageMarks};
 use lcr_github::{
-    AccessToken, AppCredentials, DEFAULT_API_URL, GithubApp, GithubError, InstallationTokens,
-    MergeCommit, PolledEvent, RepoEvent, RepoPoller, RepoSnapshot, WorkflowFile,
+    AccessToken, AppCredentials, DEFAULT_API_URL, GithubApp, GithubError, Installation,
+    InstallationTokens, MergeCommit, PolledEvent, RepoEvent, RepoPoller, RepoSnapshot,
+    WorkflowFile,
 };
-use lcr_queue::{Store, default_path};
+use lcr_queue::{Limits, NewRun, Scheduler, Store, UnitId, default_path};
+use lcr_results::ResultsServer;
 use lcr_workflow::graph::job_stages;
-use lcr_workflow::{TriggerDecision, parse_workflow, skip_instruction};
+use lcr_workflow::{DispatchInputs, TriggerDecision, Workflow, parse_workflow, skip_instruction};
+use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::checks::{CheckReporter, CheckSite, check_conclusion, not_run_output};
+use crate::execute::{
+    JobTokens, JobWorkspace, Shared, base_contexts, dependency_cache, drive, prune_actions_cache,
+    prune_dependency_caches, start_results, summary_line,
+};
+use crate::history::History;
+use crate::run::default_max_jobs;
 use crate::size::format_size;
 
 pub use config::{DaemonConfig, RepoConfig, default_config_path};
+use event::{EventSite, check_sha, event_run_info};
+
+/// Vueltas que se reintenta un evento que no se pudo atender (commit de fusión aún sin calcular,
+/// GitHub caído) antes de darlo por perdido.
+const MAX_ATTEMPTS: u32 = 10;
 
 pub struct DaemonArgs {
     pub config: PathBuf,
     pub once: bool,
+    /// Solo decir qué se lanzaría.
+    pub dry_run: bool,
 }
 
 /// Qué pasaría con un workflow ante un evento.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
     Run {
         name: String,
         jobs: usize,
+        workflow: Box<Workflow>,
     },
     Skip(String),
     /// El workflow no se puede leer: GitHub tampoco lo correría, y lcr lo dice.
     Invalid(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkflowOutcome {
     pub path: String,
     pub verdict: Verdict,
@@ -67,6 +90,7 @@ pub fn decide_workflows(
                     (Ok(_), Ok(TriggerDecision::Run)) => Verdict::Run {
                         name: workflow.name.clone().unwrap_or_else(|| file.path.clone()),
                         jobs: workflow.jobs.len(),
+                        workflow: Box::new(workflow),
                     },
                 },
             };
@@ -127,11 +151,46 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
+/// Un evento que hay que volver a intentar en la vuelta siguiente.
+struct Pending {
+    event: PolledEvent,
+    attempts: u32,
+}
+
 /// Un repo vigilado con su sondeo.
 struct Watched {
     config: RepoConfig,
-    installation: u64,
+    installation: Installation,
     poller: RepoPoller,
+    retry: Vec<Pending>,
+    /// Ejecuciones lanzadas por eventos de este repo que aún no han terminado.
+    in_flight: usize,
+    /// La foto en memoria va por delante de la guardada.
+    unsaved: bool,
+    /// En seco, en cuanto se ve un evento la foto ya no se guarda: el demonio de verdad tiene
+    /// que verlo y lanzarlo.
+    hold: bool,
+}
+
+/// Una ejecución que pide la tarea que sondea a la que corre.
+struct RunRequest {
+    /// Índice del repo en la lista de vigilados, para avisar al acabar.
+    repo: usize,
+    workflow: Box<Workflow>,
+    workflow_path: String,
+    run: RunInfo,
+    head_sha: String,
+    installation: Installation,
+    from_fork: bool,
+}
+
+/// Lo que comparte la tarea que sondea.
+struct Watcher<'a> {
+    app: &'a GithubApp,
+    tokens: &'a InstallationTokens,
+    store: &'a Store,
+    dry_run: bool,
+    requests: mpsc::UnboundedSender<RunRequest>,
 }
 
 pub fn run(args: &DaemonArgs) -> Result<(), String> {
@@ -140,17 +199,17 @@ pub fn run(args: &DaemonArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|problem| format!("cannot start the async runtime: {problem}"))?
-        .block_on(run_async(&config, args.once))
+        .block_on(run_async(&config, args))
 }
 
-async fn run_async(config: &DaemonConfig, once: bool) -> Result<(), String> {
+async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), String> {
     let pem = crate::github::read_key(&config.app_key)?;
     let credentials = AppCredentials::from_pem(config.app_id.to_string(), &pem)
         .map_err(|problem| problem.to_string())?;
     let api_url = config.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
     let app =
         Arc::new(GithubApp::new(credentials, api_url).map_err(|problem| problem.to_string())?);
-    let tokens = InstallationTokens::new(app.clone());
+    let tokens = Arc::new(InstallationTokens::new(app.clone()));
 
     let db_path = config
         .state_db
@@ -159,6 +218,17 @@ async fn run_async(config: &DaemonConfig, once: bool) -> Result<(), String> {
         .ok_or("cannot find a state directory for the database (set HOME or state-db)")?;
     let store =
         Store::open(&db_path).map_err(|problem| format!("{}: {problem}", db_path.display()))?;
+    if !args.dry_run {
+        let recovery = store
+            .recover_interrupted()
+            .map_err(|problem| format!("{}: {problem}", db_path.display()))?;
+        if !recovery.interrupted_jobs.is_empty() {
+            println!(
+                "marked {} job(s) as failed: an earlier lcr stopped while running them",
+                recovery.interrupted_jobs.len()
+            );
+        }
+    }
 
     let mut watched = Vec::new();
     for repo in &config.repos {
@@ -180,37 +250,150 @@ async fn run_async(config: &DaemonConfig, once: bool) -> Result<(), String> {
         }
         watched.push(Watched {
             config: repo.clone(),
-            installation: installation.id,
+            installation,
             poller,
+            retry: Vec::new(),
+            in_flight: 0,
+            unsaved: false,
+            hold: false,
         });
     }
     if watched.is_empty() {
         return Err("none of the configured repositories can be watched".to_owned());
     }
-    println!(
-        "lcr daemon (dry run): watching {} repositories every {} s; nothing is run",
-        watched.len(),
+    let every = format!(
+        "watching {} every {} s",
+        crate::plural(watched.len(), "repository"),
         config.poll_interval.as_secs()
     );
+    if args.dry_run {
+        println!("lcr daemon (dry run): {every}; nothing is run");
+    } else {
+        println!("lcr daemon: {every}");
+    }
     println!("{}", describe_limits(config));
 
+    let runner = if args.dry_run {
+        None
+    } else {
+        Some(Runner::start(config, app.clone(), tokens.clone(), &db_path).await?)
+    };
+    let (cancel_tx, cancel) = watch::channel(false);
+    let dry_run = args.dry_run;
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            if !dry_run {
+                eprintln!("\nstopping: running jobs are cancelled (Ctrl+C again to quit now)");
+            }
+            let _ = cancel_tx.send(true);
+            if tokio::signal::ctrl_c().await.is_ok() {
+                // Los contenedores que queden los borra `remove_orphans` al arrancar otra vez.
+                std::process::exit(130);
+            }
+        }
+    });
+
+    let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let watcher = Watcher {
+        app: &app,
+        tokens: &tokens,
+        store: &store,
+        dry_run,
+        requests: requests_tx,
+    };
+    let running = async {
+        if let Some(runner) = &runner {
+            runner.serve(requests_rx, done_tx, cancel.clone()).await;
+        }
+    };
+    let (watched_result, ()) = tokio::join!(
+        watch_loop(
+            watcher,
+            &mut watched,
+            config.poll_interval,
+            args.once,
+            done_rx,
+            cancel.clone()
+        ),
+        running
+    );
+    if let Some(runner) = runner {
+        runner.shutdown().await;
+    }
+    watched_result
+}
+
+/// Sondea los repos cada `interval` y pide sus ejecuciones; entre vuelta y vuelta apunta las que
+/// acaban para guardar las fotos. Al soltar `watcher` (al salir) la tarea que corre termina.
+async fn watch_loop(
+    watcher: Watcher<'_>,
+    watched: &mut [Watched],
+    interval: std::time::Duration,
+    once: bool,
+    mut done: mpsc::UnboundedReceiver<usize>,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<(), String> {
     loop {
-        for repo in &mut watched {
-            if let Err(problem) = poll_repo(&app, &tokens, &store, repo).await {
+        for (index, repo) in watched.iter_mut().enumerate() {
+            if let Err(problem) = poll_repo(&watcher, index, repo).await {
                 eprintln!("{}: {problem}", repo.config.full_name());
             }
+            save_if_settled(watcher.store, repo);
         }
         if once {
+            while watched.iter().any(|repo| repo.in_flight > 0) {
+                tokio::select! {
+                    Some(index) = done.recv() => finished(watcher.store, watched, index),
+                    Ok(()) = cancel.changed() => if *cancel.borrow() {
+                        return Ok(());
+                    },
+                }
+            }
             return Ok(());
         }
-        tokio::select! {
-            () = tokio::time::sleep(config.poll_interval) => {}
-            signal = tokio::signal::ctrl_c() => {
-                signal.map_err(|problem| format!("cannot listen for Ctrl-C: {problem}"))?;
-                println!("stopped");
-                return Ok(());
+        let deadline = tokio::time::Instant::now() + interval;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => break,
+                Some(index) = done.recv() => finished(watcher.store, watched, index),
+                Ok(()) = cancel.changed() => if *cancel.borrow() {
+                    println!("stopped");
+                    return Ok(());
+                },
             }
         }
+    }
+}
+
+fn finished(store: &Store, watched: &mut [Watched], index: usize) {
+    if let Some(repo) = watched.get_mut(index) {
+        repo.in_flight = repo.in_flight.saturating_sub(1);
+        save_if_settled(store, repo);
+    }
+}
+
+/// Guarda la foto del repo si todo lo que trajeron sus sondeos está atendido.
+fn save_if_settled(store: &Store, repo: &mut Watched) {
+    if !repo.unsaved || repo.hold || repo.in_flight > 0 || !repo.retry.is_empty() {
+        return;
+    }
+    let Some(snapshot) = repo.poller.snapshot() else {
+        return;
+    };
+    let saved = serde_json::to_string(snapshot)
+        .map_err(|problem| problem.to_string())
+        .and_then(|text| {
+            store
+                .save_poll_snapshot(&repo.config.full_name(), &text)
+                .map_err(|problem| problem.to_string())
+        });
+    match saved {
+        Ok(()) => repo.unsaved = false,
+        Err(problem) => eprintln!(
+            "{}: cannot save the snapshot: {problem}",
+            repo.config.full_name()
+        ),
     }
 }
 
@@ -226,22 +409,29 @@ fn load_snapshot(store: &Store, repository: &str) -> Result<Option<RepoSnapshot>
         .map_err(|problem| format!("the saved snapshot is unreadable: {problem}"))
 }
 
-async fn poll_repo(
-    app: &GithubApp,
-    tokens: &InstallationTokens,
-    store: &Store,
-    repo: &mut Watched,
-) -> Result<(), String> {
+async fn poll_repo(watcher: &Watcher<'_>, index: usize, repo: &mut Watched) -> Result<(), String> {
     let name = repo.config.full_name();
-    let token = tokens
-        .token(repo.installation)
+    let token = watcher
+        .tokens
+        .token(repo.installation.id)
         .await
         .map_err(|problem| problem.to_string())?;
+    for pending in std::mem::take(&mut repo.retry) {
+        handle_event(
+            watcher,
+            index,
+            repo,
+            &token,
+            pending.event,
+            pending.attempts,
+        )
+        .await;
+    }
     let report = match repo.poller.poll(&token).await {
         Ok(report) => report,
         Err(problem) => {
             if matches!(problem, GithubError::Api { status: 401, .. }) {
-                tokens.forget(repo.installation).await;
+                watcher.tokens.forget(repo.installation.id).await;
             }
             return Err(format!("polling failed: {problem}"));
         }
@@ -249,66 +439,137 @@ async fn poll_repo(
     if report.baseline {
         println!("{name}: first look, snapshot taken");
     }
-    if report.events.is_empty()
-        && let Some(snapshot) = repo.poller.snapshot()
-    {
-        let text = serde_json::to_string(snapshot)
-            .map_err(|problem| format!("cannot save the snapshot: {problem}"))?;
-        store
-            .save_poll_snapshot(&name, &text)
-            .map_err(|problem| format!("cannot save the snapshot: {problem}"))?;
+    repo.unsaved = true;
+    if watcher.dry_run && !report.events.is_empty() {
+        repo.hold = true;
     }
-    for event in &report.events {
-        println!("{name}: {}", describe_event(event, &name));
-        match workflows_for(app, &token, &repo.config, event).await {
-            Ok(Ok(files)) => {
-                let outcomes = decide_workflows(event, &files, &repo.config);
-                if outcomes.is_empty() {
-                    println!("  no watched workflows in that commit");
-                }
-                for outcome in outcomes {
-                    match outcome.verdict {
-                        Verdict::Run { name, jobs } => {
-                            println!(
-                                "  would run  {} — {name} ({})",
-                                outcome.path,
-                                crate::plural(jobs, "job")
-                            );
-                        }
-                        Verdict::Skip(reason) => {
-                            println!("  skip       {}: {reason}", outcome.path)
-                        }
-                        Verdict::Invalid(reason) => {
-                            println!("  invalid    {}: {reason}", outcome.path);
-                        }
-                    }
-                }
-            }
-            Ok(Err(reason)) => println!("  nothing to run: {reason}"),
-            Err(problem) => println!("  cannot read its workflows: {problem}"),
-        }
+    for event in report.events {
+        handle_event(watcher, index, repo, &token, event, 0).await;
     }
     Ok(())
 }
 
+async fn handle_event(
+    watcher: &Watcher<'_>,
+    index: usize,
+    repo: &mut Watched,
+    token: &AccessToken,
+    event: PolledEvent,
+    attempts: u32,
+) {
+    let name = repo.config.full_name();
+    let again = if attempts > 0 {
+        format!(" (attempt {})", attempts + 1)
+    } else {
+        String::new()
+    };
+    println!("{name}: {}{again}", describe_event(&event, &name));
+    let lookup = match workflows_for(watcher.app, token, &repo.config, &event).await {
+        Ok(lookup) => lookup,
+        Err(problem) => Lookup::Retry(format!("cannot read its workflows: {problem}")),
+    };
+    let (commit, files) = match lookup {
+        Lookup::Files { commit, files } => (commit, files),
+        Lookup::Nothing(reason) => {
+            println!("  nothing to run: {reason}");
+            return;
+        }
+        Lookup::Retry(reason) => {
+            if attempts + 1 < MAX_ATTEMPTS {
+                println!("  {reason}; trying again in the next poll");
+                repo.retry.push(Pending {
+                    event,
+                    attempts: attempts + 1,
+                });
+            } else {
+                println!("  {reason}; giving up after {MAX_ATTEMPTS} attempts");
+            }
+            return;
+        }
+    };
+    let outcomes = decide_workflows(&event, &files, &repo.config);
+    if outcomes.is_empty() {
+        println!("  no watched workflows in that commit");
+    }
+    let default_branch = repo
+        .poller
+        .snapshot()
+        .map(|snapshot| snapshot.default_branch.clone())
+        .unwrap_or_else(|| "main".to_owned());
+    let from_fork = match &event.event {
+        RepoEvent::PullRequest { pull, .. } => pull.is_from_fork(&name),
+        RepoEvent::Push { .. } => false,
+    };
+    for outcome in outcomes {
+        match outcome.verdict {
+            Verdict::Run {
+                name: workflow_name,
+                jobs,
+                workflow,
+            } => {
+                let verb = if watcher.dry_run {
+                    "would run"
+                } else {
+                    "run      "
+                };
+                println!(
+                    "  {verb}  {} — {workflow_name} ({})",
+                    outcome.path,
+                    crate::plural(jobs, "job")
+                );
+                if watcher.dry_run {
+                    continue;
+                }
+                let site = EventSite {
+                    repository: &name,
+                    default_branch: &default_branch,
+                    commit: &commit,
+                };
+                let request = RunRequest {
+                    repo: index,
+                    run: event_run_info(&site, &event, workflow_name),
+                    workflow,
+                    workflow_path: outcome.path,
+                    head_sha: check_sha(&event).to_owned(),
+                    installation: repo.installation.clone(),
+                    from_fork,
+                };
+                if watcher.requests.send(request).is_ok() {
+                    repo.in_flight += 1;
+                }
+            }
+            Verdict::Skip(reason) => println!("  skip       {}: {reason}", outcome.path),
+            Verdict::Invalid(reason) => println!("  invalid    {}: {reason}", outcome.path),
+        }
+    }
+}
+
+/// Qué hacer con un evento según su commit.
+enum Lookup {
+    /// Los workflows del commit en el que corren.
+    Files {
+        commit: String,
+        files: Vec<WorkflowFile>,
+    },
+    /// No se lanza nada, como en GitHub.
+    Nothing(String),
+    /// Aún no se puede saber: se reintenta en la vuelta siguiente.
+    Retry(String),
+}
+
 /// Los workflows con los que GitHub atendería el evento: en un push, los del commit empujado;
-/// en un pull request, los del commit de fusión de prueba. `Ok(Err(motivo))` cuando no se lanza
-/// nada: el commit pide saltarse la CI o no hay commit del que leerlos (conflictos...).
+/// en un pull request, los del commit de fusión de prueba.
 async fn workflows_for(
     app: &GithubApp,
     token: &AccessToken,
     repo: &RepoConfig,
     event: &PolledEvent,
-) -> Result<Result<Vec<WorkflowFile>, String>, GithubError> {
-    let head = match &event.event {
-        RepoEvent::Push { after, .. } => after,
-        RepoEvent::PullRequest { pull, .. } => &pull.head_sha,
-    };
+) -> Result<Lookup, GithubError> {
     let message = app
-        .commit_message(token, &repo.owner, &repo.name, head)
+        .commit_message(token, &repo.owner, &repo.name, check_sha(event))
         .await?;
     if let Some(instruction) = skip_instruction(&message) {
-        return Ok(Err(format!(
+        return Ok(Lookup::Nothing(format!(
             "the commit message says `{instruction}`, so GitHub does not run its workflows either"
         )));
     }
@@ -321,14 +582,14 @@ async fn workflows_for(
             {
                 MergeCommit::Ready(sha) => sha,
                 MergeCommit::Conflicts => {
-                    return Ok(Err(
+                    return Ok(Lookup::Nothing(
                         "the pull request has conflicts with its base; GitHub does not run its \
                          workflows either"
                             .to_owned(),
                     ));
                 }
                 MergeCommit::NotReady => {
-                    return Ok(Err(
+                    return Ok(Lookup::Retry(
                         "GitHub is still preparing the merge commit of the pull request".to_owned(),
                     ));
                 }
@@ -338,7 +599,252 @@ async fn workflows_for(
     let files = app
         .workflow_files(token, &repo.owner, &repo.name, &commit)
         .await?;
-    Ok(Ok(files))
+    Ok(Lookup::Files { commit, files })
+}
+
+/// Lo que comparten todas las ejecuciones del demonio.
+struct Runner<'a> {
+    config: &'a DaemonConfig,
+    app: Arc<GithubApp>,
+    tokens: Arc<InstallationTokens>,
+    db_path: &'a Path,
+    engine: Engine,
+    actions: ActionStore,
+    results: Option<ResultsServer>,
+    marks: Option<UsageMarks>,
+    max_jobs: usize,
+    /// Plazas de jobs para todas las ejecuciones juntas.
+    slots: Semaphore,
+}
+
+impl<'a> Runner<'a> {
+    async fn start(
+        config: &'a DaemonConfig,
+        app: Arc<GithubApp>,
+        tokens: Arc<InstallationTokens>,
+        db_path: &'a Path,
+    ) -> Result<Self, String> {
+        let actions_root = ActionStore::default_root()
+            .ok_or_else(|| "cannot find a cache directory for actions: set HOME".to_owned())?;
+        let actions = ActionStore::new(actions_root).map_err(|problem| problem.to_string())?;
+        let engine = Engine::connect()
+            .await
+            .map_err(|problem| problem.to_string())?;
+        let orphans = engine
+            .remove_orphans()
+            .await
+            .map_err(|problem| problem.to_string())?;
+        if orphans > 0 {
+            println!("removed {orphans} container(s) left behind by an earlier lcr");
+        }
+        let results = start_results(&engine).await;
+        let max_jobs = config.max_jobs.unwrap_or_else(default_max_jobs);
+        Ok(Self {
+            config,
+            app,
+            tokens,
+            db_path,
+            engine,
+            actions,
+            results,
+            marks: UsageMarks::default_dir().map(UsageMarks::new),
+            max_jobs,
+            slots: Semaphore::new(max_jobs),
+        })
+    }
+
+    /// Corre las ejecuciones que llegan, varias a la vez, y avisa de cada una al acabar. Termina
+    /// cuando la tarea que sondea suelta su lado y no queda nada corriendo.
+    async fn serve(
+        &self,
+        mut requests: mpsc::UnboundedReceiver<RunRequest>,
+        done: mpsc::UnboundedSender<usize>,
+        cancel: watch::Receiver<bool>,
+    ) {
+        let mut running = FuturesUnordered::new();
+        let mut open = true;
+        loop {
+            if !open && running.is_empty() {
+                return;
+            }
+            tokio::select! {
+                request = requests.recv(), if open => match request {
+                    Some(request) => {
+                        let cancel = cancel.clone();
+                        running.push(async move {
+                            let repo = request.repo;
+                            self.execute(request, cancel).await;
+                            repo
+                        });
+                    }
+                    None => open = false,
+                },
+                Some(repo) = running.next() => {
+                    // Si la tarea que sondea ya ha salido, no hay foto que guardar.
+                    let _ = done.send(repo);
+                }
+            }
+        }
+    }
+
+    /// Una ejecución entera: historial, checks, planificador y jobs.
+    async fn execute(&self, request: RunRequest, mut cancel: watch::Receiver<bool>) {
+        let RunRequest {
+            workflow,
+            workflow_path,
+            mut run,
+            head_sha,
+            installation,
+            from_fork,
+            ..
+        } = request;
+        let repository = run.repository.clone();
+        let (owner, name) = repository
+            .split_once('/')
+            .unwrap_or((repository.as_str(), repository.as_str()));
+        let history = self.open_history(&run, &workflow_path);
+        run.run_id = history
+            .as_ref()
+            .and_then(|history| u64::try_from(history.run_id().0).ok())
+            .unwrap_or_else(seconds_now);
+        run.run_number = run.run_id;
+        let prefix = format!("{repository}#{} ", run.run_id);
+        println!(
+            "{prefix}{} on {}: checks on https://github.com/{repository}/commit/{head_sha}",
+            run.workflow, run.git_ref
+        );
+        let checks = CheckReporter::new(
+            CheckSite {
+                app: self.app.clone(),
+                tokens: self.tokens.clone(),
+                installation_id: installation.id,
+                owner: owner.to_owned(),
+                repo: name.to_owned(),
+                head_sha,
+            },
+            workflow_path,
+            run.run_id,
+        );
+        // ADR 0011: el código de un fork podría envenenar la caché que luego usa `main`.
+        let dep_cache = if from_fork {
+            None
+        } else {
+            self.config
+                .dep_cache_max
+                .and_then(|_| dependency_cache(&repository, self.marks.clone()))
+        };
+        let job_tokens = JobTokens {
+            app: self.app.clone(),
+            installation,
+            repository: name.to_owned(),
+            read_only: from_fork,
+        };
+        let mut scheduler = match Scheduler::new(
+            &workflow,
+            base_contexts(&run, &DispatchInputs::default()),
+            None,
+            Limits {
+                max_jobs: self.max_jobs,
+            },
+        ) {
+            Ok(scheduler) => scheduler,
+            Err(problem) => {
+                // Sin plan no hay jobs: un check con el nombre del workflow cuenta por qué.
+                let reason = problem.to_string();
+                println!("{prefix}cannot plan the workflow: {reason}");
+                checks
+                    .completed(
+                        UnitId(0),
+                        &run.workflow,
+                        check_conclusion(lcr_exec::JobConclusion::Failure),
+                        &not_run_output(lcr_exec::JobConclusion::Failure, &reason),
+                    )
+                    .await;
+                if let Some(history) = history {
+                    history.complete();
+                }
+                return;
+            }
+        };
+        let shared = Shared {
+            workflow: &workflow,
+            image_map: &self.config.images,
+            engine: &self.engine,
+            actions: &self.actions,
+            run: &run,
+            workspace: JobWorkspace::Empty {
+                name: name.to_owned(),
+            },
+            results: self.results.as_ref(),
+            history: history.as_ref(),
+            dep_cache: dep_cache.as_ref(),
+            checks: Some(&checks),
+            job_tokens: Some(&job_tokens),
+            slots: Some(&self.slots),
+            debug: false,
+            log_prefix: prefix.clone(),
+            prefixed: true,
+        };
+        let runner_errors = drive(&mut scheduler, &shared, &mut cancel).await;
+        println!(
+            "\n{prefix}{} {}",
+            scheduler.conclusion().as_str(),
+            summary_line(scheduler.units())
+        );
+        for error in &runner_errors {
+            eprintln!("{prefix}error: {error}");
+        }
+        if let Some(history) = history {
+            history.complete();
+        }
+        if let Some(server) = &self.results {
+            prune_actions_cache(server, self.config.actions_cache_max);
+        }
+        if let Some(max_bytes) = self.config.dep_cache_max {
+            prune_dependency_caches(&self.engine, self.marks.as_ref(), max_bytes).await;
+        }
+    }
+
+    /// La ejecución en el historial. Sin él corre igual, con la hora como id.
+    fn open_history(&self, run: &RunInfo, workflow_path: &str) -> Option<History> {
+        let new_run = NewRun {
+            repository: run.repository.clone(),
+            workflow_path: workflow_path.to_owned(),
+            workflow_name: run.workflow.clone(),
+            event: run.event_name.clone(),
+            git_ref: run.git_ref.clone(),
+            sha: run.sha.clone(),
+            // Si el demonio muere, el siguiente cierra lo que quedó a medias y el evento se
+            // vuelve a lanzar (su foto no se guardó): no hay que retomar nada.
+            tied_to_process: true,
+        };
+        let opened = Store::open(self.db_path)
+            .and_then(|store| History::create(store, self.db_path.to_owned(), &new_run));
+        match opened {
+            Ok(history) => Some(history),
+            Err(problem) => {
+                eprintln!(
+                    "warning: no history for this run of {}: {problem}",
+                    run.repository
+                );
+                None
+            }
+        }
+    }
+
+    async fn shutdown(self) {
+        if let Some(server) = self.results
+            && let Err(problem) = server.shutdown().await
+        {
+            eprintln!("warning: {problem}");
+        }
+    }
+}
+
+fn seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]
@@ -380,21 +886,18 @@ mod tests {
     fn a_push_runs_the_workflows_whose_filters_let_it_through() {
         let files = [file("ci.yml", CI), file("release.yml", RELEASE)];
         let outcomes = decide_workflows(&push("main", Some(&["src/lib.rs"])), &files, &repo(&[]));
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].path, ".github/workflows/ci.yml");
+        assert!(matches!(
+            &outcomes[0].verdict,
+            Verdict::Run { name, jobs: 2, workflow } if name == "CI" && workflow.jobs.contains_key("lint")
+        ));
         assert_eq!(
-            outcomes,
-            [
-                WorkflowOutcome {
-                    path: ".github/workflows/ci.yml".into(),
-                    verdict: Verdict::Run {
-                        name: "CI".into(),
-                        jobs: 2
-                    },
-                },
-                WorkflowOutcome {
-                    path: ".github/workflows/release.yml".into(),
-                    verdict: Verdict::Skip("branch `main` does not pass the branch filters".into()),
-                },
-            ]
+            outcomes[1],
+            WorkflowOutcome {
+                path: ".github/workflows/release.yml".into(),
+                verdict: Verdict::Skip("branch `main` does not pass the branch filters".into()),
+            }
         );
     }
 

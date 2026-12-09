@@ -114,22 +114,22 @@ enum Command {
         #[arg(long, env = "LCR_GITHUB_APP_KEY", value_name = "PATH")]
         app_key: Option<PathBuf>,
     },
-    /// Watch the repositories of a configuration file and say which workflows each change
-    /// would run (`$XDG_CONFIG_HOME/lcr/daemon.toml` by default).
+    /// Watch the repositories of a configuration file and run the workflows each change
+    /// triggers, reporting every job as a check run (`$XDG_CONFIG_HOME/lcr/daemon.toml` by
+    /// default).
     ///
     /// The first look at a repository only takes a snapshot; from then on every push and pull
-    /// request is checked against the `on:` filters of the workflows in its commit. Stop it
-    /// with Ctrl-C.
+    /// request is checked against the `on:` filters of the workflows in its commit, and the
+    /// ones that pass run in Docker. Stop it with Ctrl-C.
     Daemon {
         /// Configuration file.
         #[arg(long, value_name = "PATH")]
         config: Option<PathBuf>,
-        /// Poll every repository once and exit.
+        /// Poll every repository once, wait for the runs it starts and exit.
         #[arg(long)]
         once: bool,
-        /// Only say what would run; nothing is run and no check is created. Running jobs from
-        /// the daemon is not available yet, so this is required.
-        #[arg(long, required = true)]
+        /// Only say what would run; nothing is run and no check is created.
+        #[arg(long)]
         dry_run: bool,
     },
     /// Talk to GitHub as the GitHub App.
@@ -244,10 +244,11 @@ fn main() -> ExitCode {
         Command::Daemon {
             config,
             once,
-            dry_run: _,
+            dry_run,
         } => daemon::run(&daemon::DaemonArgs {
             config: config.unwrap_or_else(daemon::default_config_path),
             once,
+            dry_run,
         }),
         Command::Github {
             command:
