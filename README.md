@@ -57,6 +57,8 @@ The design decisions behind the runner as a whole (interpreting workflows instea
 
 25. **Report every job as a check run** of the GitHub App, next to GitHub's own: created *queued* when the scheduler queues the job, *in progress* when it starts and *completed* with the job's conclusion. The title says what happened in one line (`All 8 steps passed`, ``Failed at `cargo test` ``), the summary lists every step with its outcome, runner notices and the steps' `GITHUB_STEP_SUMMARY`, and the text carries the end of the log in a code block, as much as fits GitHub's 65,535 characters and saying how many earlier lines were left out. Annotations go in batches of 50, the API's limit per request; those without a file, such as the runner's own, are placed on line 1 of the workflow, as the official runner does. Anything `lcr` cannot run is a failure with its reason, never a green or grey check, and a GitHub API error is reported without stopping the job.
 
+26. **Run on its own.** `lcr daemon` puts the pieces together: it polls the configured repositories, reads the workflows at the commit of each change straight from GitHub, applies their `on:` filters and `[skip ci]`, and runs what passes with the same engine as `lcr run`, but starting each job from an empty workspace with its own `GITHUB_TOKEN`, as GitHub does. Each run gets its id from the state database, which is also `github.run_id` and the key of its checks, so a re-run asked for on GitHub can be traced back to it. Runs go side by side under one global job limit, and a repository's snapshot is only saved once everything its changes started has finished, so nothing is lost if the daemon stops.
+
 ## Architecture
 
 ```text
@@ -115,12 +117,13 @@ local-ci-runner/
 │   │   └── src/reruns.rs         re-runs asked for on GitHub, seen through the app's check suite
 │   └── lcr-cli/                  the `lcr` binary
 │       ├── src/checkout.rs       disposable copy of the local checkout for each job
-│       ├── src/history.rs        saves each `lcr run` in the history database
-│       ├── src/checks.rs         `lcr run --checks`: each job's log and result as its check run
+│       ├── src/history.rs        saves each run in the history database
+│       ├── src/execute.rs        the run engine shared by `lcr run` and `lcr daemon`: scheduler, jobs, checks, live log
+│       ├── src/checks.rs         each job's log and result as its check run
 │       ├── src/github.rs         `lcr github check` and `lcr github reruns`
-│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling and which workflows each change runs
+│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, and running them
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
-│       └── src/run.rs            `lcr run`: drives the scheduler, runs jobs concurrently, live log, Ctrl+C
+│       └── src/run.rs            `lcr run`: a workflow on the local checkout, with Ctrl+C
 ├── docs/decisions/               architecture decision records
 ├── examples/daemon.toml          every daemon setting, kept valid by a test
 └── tests/fixtures/               real workflows and action manifests from public repositories
@@ -327,7 +330,7 @@ GitHub's **Run workflow** button is not supported: it creates a GitHub Actions r
 
 ### Watch repositories
 
-`lcr daemon` watches the repositories listed in `~/.config/lcr/daemon.toml` (see [`examples/daemon.toml`](examples/daemon.toml) for every setting) and decides, for each push and pull request, which workflows GitHub would run. It reads those workflows from GitHub at the commit of the event, so no local checkout is needed: the pushed commit for a push and the test merge commit for a pull request, exactly as GitHub does. Commits whose message says `[skip ci]` (or `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, or a `skip-checks: true` trailer) run nothing, and pull requests with conflicts run nothing either.
+`lcr daemon` watches the repositories listed in `~/.config/lcr/daemon.toml` (see [`examples/daemon.toml`](examples/daemon.toml) for every setting), decides for each push and pull request which workflows GitHub would run, runs them in Docker and reports every job as a check run of the App on the commit. It reads those workflows from GitHub at the commit of the event, so no local checkout is needed: the pushed commit for a push and the test merge commit for a pull request, exactly as GitHub does. Commits whose message says `[skip ci]` (or `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, or a `skip-checks: true` trailer) run nothing, and pull requests with conflicts run nothing either.
 
 ```toml
 app-id = 1234567
@@ -340,7 +343,23 @@ name = "you/another-repo"
 workflows = ["ci.yml"]   # only these files of .github/workflows
 ```
 
-The first look at a repository only takes a snapshot of its branches, tags and pull requests, which is kept in the state database so that what is pushed while the daemon is stopped is still seen. With `--dry-run` it says what it would run without running anything; `--once` polls every repository once and exits:
+The first look at a repository only takes a snapshot of its branches, tags and pull requests, which is kept in the state database so that what is pushed while the daemon is stopped is still seen. From then on, each triggered workflow runs with the same engine as `lcr run`:
+
+```console
+$ lcr daemon
+lcr daemon: watching 2 repositories every 60 s
+you/your-repo: push to refs/heads/main (5d95e4c)
+  run        .github/workflows/ci.yml — CI (1 job)
+you/your-repo#1 CI on refs/heads/main: checks on https://github.com/you/your-repo/commit/5d95e4c…
+you/your-repo#1 rust |   ── Run actions/checkout@v7
+…
+you/your-repo#1 rust |   ✓ success in 32.0s
+you/your-repo#1 success (success 1)
+```
+
+Unlike `lcr run`, each job starts from an empty workspace, as on GitHub, and its own `actions/checkout` downloads the code with the job's `GITHUB_TOKEN`. Pull requests run on GitHub's test merge commit (`refs/pull/<n>/merge`) and their checks show up on the head of the branch. Several runs go at once, and `max-jobs` caps the jobs of all of them together. Pull requests from forks get a read-only token and no dependency cache. A repository's snapshot is only saved once every run its changes started has finished, so a daemon stopped half-way runs those changes again when it comes back, and a change it cannot handle yet (a pull request whose merge commit GitHub is still preparing, or GitHub being unreachable) is retried on the next poll. Ctrl+C cancels the running jobs, letting their `always()` steps run, and a second Ctrl+C quits at once.
+
+With `--dry-run` it only says what it would run; `--once` polls every repository once, waits for the runs it starts and exits:
 
 ```console
 $ lcr daemon --dry-run --once
