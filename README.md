@@ -57,7 +57,7 @@ The design decisions behind the runner as a whole (interpreting workflows instea
 
 25. **Report every job as a check run** of the GitHub App, next to GitHub's own: created *queued* when the scheduler queues the job, *in progress* when it starts and *completed* with the job's conclusion. The title says what happened in one line (`All 8 steps passed`, ``Failed at `cargo test` ``), the summary lists every step with its outcome, runner notices and the steps' `GITHUB_STEP_SUMMARY`, and the text carries the end of the log in a code block, as much as fits GitHub's 65,535 characters and saying how many earlier lines were left out. Annotations go in batches of 50, the API's limit per request; those without a file, such as the runner's own, are placed on line 1 of the workflow, as the official runner does. Anything `lcr` cannot run is a failure with its reason, never a green or grey check, and a GitHub API error is reported without stopping the job.
 
-26. **Run on its own.** `lcr daemon` puts the pieces together: it polls the configured repositories, reads the workflows at the commit of each change straight from GitHub, applies their `on:` filters and `[skip ci]`, and runs what passes with the same engine as `lcr run`, but starting each job from an empty workspace with its own `GITHUB_TOKEN`, as GitHub does. Each run gets its id from the state database, which is also `github.run_id` and the key of its checks, so when **Re-run** is pressed on GitHub it finds the run in its history and repeats it on the same commit, with the same event and the next `run_attempt`. Runs go side by side under one global job limit, a workflow's `concurrency` group decides which of them waits or is cancelled, and a repository's snapshot is only saved once everything its changes started has finished, so nothing is lost if the daemon stops.
+26. **Run on its own.** `lcr daemon` puts the pieces together: it polls the configured repositories, reads the workflows at the commit of each change straight from GitHub, applies their `on:` filters and `[skip ci]`, and runs what passes with the same engine as `lcr run`, but starting each job from an empty workspace with its own `GITHUB_TOKEN`, as GitHub does. Each run gets its id from the state database, which is also `github.run_id` and the key of its checks, so when **Re-run** is pressed on GitHub it finds the run in its history and repeats it on the same commit, with the same event and the next `run_attempt`. Runs go side by side under one global job limit, a `concurrency` group, of a workflow or of a single job, decides which of them waits or is cancelled, and a repository's snapshot is only saved once everything its changes started has finished, so nothing is lost if the daemon stops.
 
 ## Architecture
 
@@ -120,6 +120,7 @@ local-ci-runner/
 │       ├── src/history.rs        saves each run in the history database
 │       ├── src/execute.rs        the run engine shared by `lcr run` and `lcr daemon`: scheduler, jobs, checks, live log
 │       ├── src/checks.rs         each job's log and result as its check run
+│       ├── src/job_groups.rs     job-level concurrency groups shared between the daemon's runs
 │       ├── src/github.rs         `lcr github check` and `lcr github reruns`
 │       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, running them and repeating re-runs
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
@@ -375,6 +376,8 @@ you/your-repo#2 waiting: another run holds the concurrency group `ci-refs/heads/
 you/your-repo#1 cancelled (cancelled 1)
 you/your-repo#2 its turn in the concurrency group: starting
 ```
+
+A job-level `concurrency` group follows the same rules across runs. Before its container starts, a job such as `deploy` with `concurrency: deploy-prod` claims the group: it waits (its check stays queued) while a job from another run holds it, replaces a job that was already waiting, and with `cancel-in-progress` cancels the running one first. A job and a whole run can share a group too, since groups belong to the repository. A job whose own run already holds that group as its workflow-level group simply goes ahead instead of waiting for itself.
 
 With `--dry-run` it only says what it would run; `--once` polls every repository once, waits for the runs it starts and exits:
 
