@@ -447,8 +447,24 @@ fn plan(file: &Path, event: &str, git_ref: &str, images: &[String]) -> Result<()
 
 fn plural(count: usize, noun: &str) -> String {
     if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
+        return format!("1 {noun}");
+    }
+    // Consonante + «y» hace «-ies» en inglés («repository» → «repositories»; «key» → «keys»).
+    match noun.strip_suffix('y') {
+        Some(stem) if !stem.ends_with(['a', 'e', 'i', 'o', 'u']) => format!("{count} {stem}ies"),
+        _ => format!("{count} {noun}s"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plural;
+
+    #[test]
+    fn plurals_read_as_english() {
+        assert_eq!(plural(1, "repository"), "1 repository");
+        assert_eq!(plural(34, "repository"), "34 repositories");
+        assert_eq!(plural(2, "key"), "2 keys");
+        assert_eq!(plural(0, "job"), "0 jobs");
     }
 }

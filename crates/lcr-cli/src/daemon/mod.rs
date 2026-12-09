@@ -139,7 +139,7 @@ pub fn describe_event(event: &PolledEvent, repository: &str) -> String {
 /// ha leído como se quería.
 pub fn describe_limits(config: &DaemonConfig) -> String {
     let jobs = match config.max_jobs {
-        Some(count) => format!("at most {count} jobs at once"),
+        Some(count) => format!("at most {} at once", crate::plural(count, "job")),
         None => "as many jobs at once as fit in half the CPU cores".to_owned(),
     };
     let dependencies = match config.dep_cache_max {
