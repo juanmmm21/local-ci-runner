@@ -104,6 +104,12 @@ CREATE TABLE poll_snapshots (
     saved_at INTEGER NOT NULL
 );
 "#,
+    r#"
+CREATE TABLE run_seeds (
+    run_id INTEGER PRIMARY KEY REFERENCES runs (id) ON DELETE CASCADE,
+    seed TEXT NOT NULL
+);
+"#,
 ];
 
 /// Versión del esquema que entiende este `lcr`.

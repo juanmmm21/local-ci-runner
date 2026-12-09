@@ -13,6 +13,7 @@ mod model;
 mod recorder;
 mod scheduler;
 mod schema;
+mod seeds;
 mod snapshots;
 mod store;
 
@@ -25,6 +26,7 @@ pub use model::{
 pub use recorder::JobRecorder;
 pub use scheduler::{Decision, Limits, ScheduleError, Scheduler, Unit, UnitId};
 pub use schema::SCHEMA_VERSION;
+pub use seeds::StoredSeed;
 pub use store::{DB_FILE_NAME, Store, default_path};
 
 #[cfg(test)]
