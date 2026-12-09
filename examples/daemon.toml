@@ -21,6 +21,15 @@ actions-cache-max = "20G"
 # [images]
 # ubuntu-latest = "catthehacker/ubuntu:full-24.04"
 
+# Run a command when a run fails (not when it is cancelled). It gets a JSON notice on its
+# standard input: repository, workflow, branch, the jobs that failed with their broken step and
+# errors, and a link to the checks. No shell is involved: the first item is the program. The
+# service's PATH is not your terminal's, so give a full path. It may take `timeout` seconds
+# (default 30) before it is stopped. `lcr daemon notify RUN` sends the notice of a saved run.
+# [notify]
+# command = ["/usr/local/bin/ci-alert", "--from", "lcr"]
+# timeout = 30
+
 [[repo]]
 name = "juanmmm21/local-ci-runner"
 

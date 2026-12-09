@@ -198,6 +198,22 @@ enum DaemonCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Send the failure notice of a saved run to the `[notify]` command, as the daemon does
+    /// when a run fails: a way to try the command without waiting for something to break.
+    Notify {
+        /// The run (its number in `lcr status`); it must have failed.
+        #[arg(value_name = "RUN")]
+        run: i64,
+        /// Configuration file with the `[notify]` command.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+        /// History database instead of the configuration's.
+        #[arg(long, value_name = "PATH")]
+        state_db: Option<PathBuf>,
+        /// Only print the JSON the command would get on its standard input.
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -314,6 +330,21 @@ fn main() -> ExitCode {
             config: config.unwrap_or_else(daemon::default_config_path),
             unit_dir,
             force,
+        }),
+        Command::Daemon {
+            action:
+                Some(DaemonCommand::Notify {
+                    run,
+                    config,
+                    state_db,
+                    print,
+                }),
+            ..
+        } => daemon::notify::notify_command(&daemon::notify::NotifyArgs {
+            config: config.unwrap_or_else(daemon::default_config_path),
+            run,
+            state_db,
+            print,
         }),
         Command::Daemon {
             action: None,

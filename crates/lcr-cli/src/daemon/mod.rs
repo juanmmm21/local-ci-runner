@@ -10,6 +10,7 @@
 pub mod config;
 pub mod event;
 pub mod group;
+pub mod notify;
 pub mod rerun;
 pub mod unit;
 
@@ -1111,7 +1112,7 @@ impl<'a> Runner<'a> {
     /// Una ejecución que no llega a planificarse antes de pedir su grupo.
     async fn fail_unplanned(&self, prepared: Prepared, reason: &str, lanes: &Lanes<'_>) {
         let repo = prepared.repo;
-        report_unplanned(
+        let stored = report_unplanned(
             &prepared.checks,
             &prepared.run.workflow,
             prepared.history,
@@ -1119,7 +1120,34 @@ impl<'a> Runner<'a> {
             reason,
         )
         .await;
+        self.notify_failure(&prepared.prefix, stored, Some(reason))
+            .await;
         let _ = lanes.done.send(repo);
+    }
+
+    /// Manda el aviso de una ejecución que ha fallado, si hay orden en `[notify]` (ADR 0023).
+    /// Espera a la orden (como mucho su `timeout`) en un hilo aparte: así el resultado queda en
+    /// el log y con `--once` no se pierde al salir. Un aviso que falla nunca toca la ejecución.
+    async fn notify_failure(&self, prefix: &str, run: Option<RunId>, reason: Option<&str>) {
+        let Some(config) = self.config.notify.clone() else {
+            return;
+        };
+        let Some(run) = run else {
+            eprintln!("{prefix}warning: no failure notice: this run has no history");
+            return;
+        };
+        let db_path = self.db_path.to_owned();
+        let reason = reason.map(str::to_owned);
+        let sent = tokio::task::spawn_blocking(move || {
+            let notice = notify::notice_from_history(&db_path, run, reason.as_deref())?;
+            notify::send(&config, &notice)
+        })
+        .await;
+        match sent {
+            Ok(Ok(())) => println!("{prefix}failure notice sent"),
+            Ok(Err(problem)) => eprintln!("{prefix}warning: failure notice not sent: {problem}"),
+            Err(problem) => eprintln!("{prefix}warning: failure notice not sent: {problem}"),
+        }
     }
 
     /// Una ejecución entera: planificador y jobs, con sus checks y su historial.
@@ -1163,7 +1191,9 @@ impl<'a> Runner<'a> {
             Ok(scheduler) => scheduler,
             Err(problem) => {
                 let reason = problem.to_string();
-                report_unplanned(&checks, &run.workflow, history, &prefix, &reason).await;
+                let stored =
+                    report_unplanned(&checks, &run.workflow, history, &prefix, &reason).await;
+                self.notify_failure(&prefix, stored, Some(&reason)).await;
                 return;
             }
         };
@@ -1196,8 +1226,12 @@ impl<'a> Runner<'a> {
         for error in &runner_errors {
             eprintln!("{prefix}error: {error}");
         }
+        let stored = history.as_ref().map(History::run_id);
         if let Some(history) = history {
             history.complete();
+        }
+        if notify::should_notify(scheduler.conclusion()) {
+            self.notify_failure(&prefix, stored, None).await;
         }
         if let Some(server) = &self.results {
             prune_actions_cache(server, self.config.actions_cache_max);
@@ -1244,14 +1278,14 @@ impl<'a> Runner<'a> {
 }
 
 /// Sin plan no hay jobs: un check con el nombre del workflow cuenta por qué y la ejecución queda
-/// fallida.
+/// fallida. Devuelve su id en el historial, si lo tiene, para el aviso.
 async fn report_unplanned(
     checks: &CheckReporter,
     workflow: &str,
     history: Option<History>,
     prefix: &str,
     reason: &str,
-) {
+) -> Option<RunId> {
     println!("{prefix}cannot plan the workflow: {reason}");
     let failure = lcr_exec::JobConclusion::Failure;
     checks
@@ -1262,9 +1296,11 @@ async fn report_unplanned(
             &not_run_output(failure, reason),
         )
         .await;
+    let stored = history.as_ref().map(History::run_id);
     if let Some(history) = history {
         history.complete();
     }
+    stored
 }
 
 /// Una ejecución apuntada en el historial, con su id y sus checks, que aún no ha arrancado.

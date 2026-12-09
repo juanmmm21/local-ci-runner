@@ -139,7 +139,7 @@ fn load_rows(store: &Store, query: &RunQuery) -> Result<Vec<RunRow>, lcr_queue::
     Ok(rows)
 }
 
-fn load_detail(store: &Store, id: RunId, path: &Path) -> Result<RunDetail, String> {
+pub fn load_detail(store: &Store, id: RunId, path: &Path) -> Result<RunDetail, String> {
     let error = |error: lcr_queue::QueueError| error.to_string();
     let run = store
         .run(id)
@@ -505,7 +505,7 @@ fn annotation_text(annotation: &lcr_exec::Annotation) -> String {
     text
 }
 
-fn is_failure(conclusion: Option<JobConclusion>) -> bool {
+pub fn is_failure(conclusion: Option<JobConclusion>) -> bool {
     matches!(
         conclusion,
         Some(JobConclusion::Failure | JobConclusion::TimedOut)

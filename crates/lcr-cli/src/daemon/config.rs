@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use lcr_exec::ImageMap;
 use serde::Deserialize;
 
+use crate::daemon::notify::{DEFAULT_NOTIFY_TIMEOUT_SECS, NotifyConfig};
 use crate::size::parse_size;
 
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
@@ -52,6 +53,8 @@ pub struct DaemonConfig {
     pub state_db: Option<PathBuf>,
     pub images: ImageMap,
     pub repos: Vec<RepoConfig>,
+    /// La orden que recibe el aviso de cada ejecución fallida; `None`, sin avisos.
+    pub notify: Option<NotifyConfig>,
 }
 
 /// Dónde resolver las rutas relativas y `~/` de la configuración.
@@ -101,6 +104,14 @@ struct RawConfig {
     images: IndexMap<String, String>,
     #[serde(default)]
     repo: Vec<RawRepo>,
+    notify: Option<RawNotify>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNotify {
+    command: Vec<String>,
+    timeout: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +189,11 @@ impl DaemonConfig {
             }
         }
 
+        let notify = raw
+            .notify
+            .map(|notify| notify_config(notify, base))
+            .transpose()?;
+
         Ok(Self {
             app_id: raw.app_id,
             app_key: match raw.app_key {
@@ -195,6 +211,7 @@ impl DaemonConfig {
                 .transpose()?,
             images,
             repos,
+            notify,
         })
     }
 
@@ -248,6 +265,34 @@ fn repo_config(index: usize, repo: RawRepo) -> Result<RepoConfig, ConfigError> {
         owner: owner.to_owned(),
         name: name.to_owned(),
         workflows: repo.workflows,
+    })
+}
+
+fn notify_config(raw: RawNotify, base: &PathBase) -> Result<NotifyConfig, ConfigError> {
+    let mut command = raw.command;
+    let Some(program) = command.first_mut() else {
+        return Err(error(
+            "notify.command",
+            "is empty; give the program and its arguments, like [\"/usr/local/bin/alert\", \"lcr\"]",
+        ));
+    };
+    if program.trim().is_empty() {
+        return Err(error("notify.command[0]", "the program is empty"));
+    }
+    // Un nombre suelto se busca en el PATH del servicio, que no es el de la terminal: una ruta
+    // con `/` o `~/` se resuelve aquí para que no dependa de eso.
+    if program.contains('/') {
+        *program = resolve_path(program, base, "notify.command[0]")?
+            .to_string_lossy()
+            .into_owned();
+    }
+    let timeout = raw.timeout.unwrap_or(DEFAULT_NOTIFY_TIMEOUT_SECS);
+    if timeout == 0 {
+        return Err(error("notify.timeout", "must be at least 1 second"));
+    }
+    Ok(NotifyConfig {
+        command,
+        timeout: Duration::from_secs(timeout),
     })
 }
 
@@ -341,6 +386,50 @@ name = "juanmmm21/local-ci-runner"
             }]
         );
         assert!(config.repos[0].watches_workflow("anything.yml"));
+        assert_eq!(config.notify, None);
+    }
+
+    #[test]
+    fn the_notify_command_is_read_with_its_program_resolved() {
+        let config = |notify: &str| {
+            parse(&format!(
+                "app-id = 1\n\n{notify}\n\n[[repo]]\nname = \"juanmmm21/infraping\"\n"
+            ))
+        };
+        let read = config("[notify]\ncommand = [\"~/bin/alert\", \"--from\", \"lcr\"]")
+            .unwrap()
+            .notify;
+        assert_eq!(
+            read,
+            Some(NotifyConfig {
+                command: vec!["/home/juan/bin/alert".into(), "--from".into(), "lcr".into()],
+                timeout: Duration::from_secs(DEFAULT_NOTIFY_TIMEOUT_SECS),
+            })
+        );
+        let relative = config("[notify]\ncommand = [\"hooks/alert.sh\"]\ntimeout = 5")
+            .unwrap()
+            .notify
+            .unwrap();
+        assert_eq!(relative.command, ["/etc/lcr/hooks/alert.sh"]);
+        assert_eq!(relative.timeout, Duration::from_secs(5));
+        // Un nombre suelto se deja para el PATH.
+        let bare = config("[notify]\ncommand = [\"notify-send\"]")
+            .unwrap()
+            .notify
+            .unwrap();
+        assert_eq!(bare.command, ["notify-send"]);
+
+        for (notify, field) in [
+            ("[notify]\ncommand = []", "notify.command"),
+            ("[notify]\ncommand = [\" \"]", "notify.command[0]"),
+            ("[notify]\ncommand = [\"a\"]\ntimeout = 0", "notify.timeout"),
+        ] {
+            assert_eq!(
+                config(notify).err().map(|problem| problem.field).as_deref(),
+                Some(field)
+            );
+        }
+        assert!(config("[notify]\ncommand = [\"a\"]\nshell = true").is_err());
     }
 
     #[test]
