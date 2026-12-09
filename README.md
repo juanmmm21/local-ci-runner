@@ -57,7 +57,7 @@ The design decisions behind the runner as a whole (interpreting workflows instea
 
 25. **Report every job as a check run** of the GitHub App, next to GitHub's own: created *queued* when the scheduler queues the job, *in progress* when it starts and *completed* with the job's conclusion. The title says what happened in one line (`All 8 steps passed`, ``Failed at `cargo test` ``), the summary lists every step with its outcome, runner notices and the steps' `GITHUB_STEP_SUMMARY`, and the text carries the end of the log in a code block, as much as fits GitHub's 65,535 characters and saying how many earlier lines were left out. Annotations go in batches of 50, the API's limit per request; those without a file, such as the runner's own, are placed on line 1 of the workflow, as the official runner does. Anything `lcr` cannot run is a failure with its reason, never a green or grey check, and a GitHub API error is reported without stopping the job.
 
-26. **Run on its own.** `lcr daemon` puts the pieces together: it polls the configured repositories, reads the workflows at the commit of each change straight from GitHub, applies their `on:` filters and `[skip ci]`, and runs what passes with the same engine as `lcr run`, but starting each job from an empty workspace with its own `GITHUB_TOKEN`, as GitHub does. Each run gets its id from the state database, which is also `github.run_id` and the key of its checks, so when **Re-run** is pressed on GitHub it finds the run in its history and repeats it on the same commit, with the same event and the next `run_attempt`. Runs go side by side under one global job limit, and a repository's snapshot is only saved once everything its changes started has finished, so nothing is lost if the daemon stops.
+26. **Run on its own.** `lcr daemon` puts the pieces together: it polls the configured repositories, reads the workflows at the commit of each change straight from GitHub, applies their `on:` filters and `[skip ci]`, and runs what passes with the same engine as `lcr run`, but starting each job from an empty workspace with its own `GITHUB_TOKEN`, as GitHub does. Each run gets its id from the state database, which is also `github.run_id` and the key of its checks, so when **Re-run** is pressed on GitHub it finds the run in its history and repeats it on the same commit, with the same event and the next `run_attempt`. Runs go side by side under one global job limit, a workflow's `concurrency` group decides which of them waits or is cancelled, and a repository's snapshot is only saved once everything its changes started has finished, so nothing is lost if the daemon stops.
 
 ## Architecture
 
@@ -365,6 +365,15 @@ The **Re-run** buttons of its checks work too. For a week after a run, the daemo
 you/your-repo: re-run requested on 685adf7
   re-run       .github/workflows/ci.yml — CI (run 1, attempt 2)
 you/your-repo#2 CI on refs/heads/main (attempt 2): checks on https://github.com/you/your-repo/commit/685adf7…
+```
+
+A workflow-level `concurrency` group is shared between the daemon's runs with GitHub's rules. The group is evaluated with the run's `github` context and claimed before any job starts. A newer run waits for the one holding the group and replaces any run that was already waiting, which ends as a cancelled check that names the newer run. With `cancel-in-progress` the newer run first cancels the running one and starts once its containers are gone. The common `ci-${{ github.ref }}` pattern therefore behaves as on GitHub when two pushes land on the same branch:
+
+```console
+you/your-repo#2 cancels run 1: newer in the concurrency group `ci-refs/heads/main` with cancel-in-progress
+you/your-repo#2 waiting: another run holds the concurrency group `ci-refs/heads/main`
+you/your-repo#1 cancelled (cancelled 1)
+you/your-repo#2 its turn in the concurrency group: starting
 ```
 
 With `--dry-run` it only says what it would run; `--once` polls every repository once, waits for the runs it starts and exits:
