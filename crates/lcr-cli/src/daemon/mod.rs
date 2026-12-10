@@ -1170,15 +1170,16 @@ impl<'a> Runner<'a> {
         let name = repository
             .split_once('/')
             .map_or(repository.as_str(), |(_, name)| name);
-        // ADR 0011: el código de un fork podría envenenar la caché que luego usa `main`.
-        let dep_cache = if from_fork {
-            None
-        } else {
+        let trust = Trust::of(from_fork, &run.git_ref, run.head_ref.as_deref());
+        // ADR 0011 y 0026: los volúmenes son del repo entero, así que el código de un fork o de
+        // una dependencia sin revisar podría envenenar la caché que luego usa `main` con secretos.
+        let dep_cache = if trust.shares_dependency_cache() {
             self.config
                 .dep_cache_max
                 .and_then(|_| dependency_cache(&repository, self.marks.clone()))
+        } else {
+            None
         };
-        let trust = Trust::of(from_fork, &run.git_ref, run.head_ref.as_deref());
         let job_tokens = JobTokens {
             app: self.app.clone(),
             installation,

@@ -28,6 +28,12 @@ impl Trust {
         Trust::Trusted
     }
 
+    /// Si monta la caché de dependencias del repo, que es una para todas las ramas: lo que deje
+    /// un job no fiable lo restauraría después `main`, con secretos (ADR 0011).
+    pub fn shares_dependency_cache(self) -> bool {
+        self == Trust::Trusted
+    }
+
     /// GitHub les da un `GITHUB_TOKEN` de solo lectura.
     pub fn read_only_token(self) -> bool {
         self != Trust::Trusted
@@ -82,9 +88,11 @@ mod tests {
     #[test]
     fn untrusted_code_gets_no_secrets_and_a_read_only_token() {
         assert!(!Trust::Trusted.read_only_token());
+        assert!(Trust::Trusted.shares_dependency_cache());
         assert_eq!(Trust::Trusted.withheld_reason(), None);
         for trust in [Trust::Fork, Trust::Dependabot] {
             assert!(trust.read_only_token());
+            assert!(!trust.shares_dependency_cache());
             assert!(trust.withheld_reason().is_some());
         }
     }
