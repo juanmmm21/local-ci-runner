@@ -31,7 +31,8 @@ de lcr no sabe es quién empujó: sin webhooks no hay `actor` (ADR 0013).
    confianza con lo guardado en su semilla (fork, ref y rama), así que tampoco ganan nada.
 3. **Solo `Trusted` recibe secretos**; `Fork` y `Dependabot` reciben un token de solo lectura
    (antes solo los forks). A estos ni se les abre el fichero: uno roto no les para la ejecución.
-   La caché de dependencias sigue negada solo a forks (ADR 0011).
+   Tampoco montan la caché de dependencias (ADR 0011): sus volúmenes son del repo entero, y una
+   dependencia comprometida que se quedara ahí la restauraría después `main`, con secretos.
 4. **Se leen en cada ejecución**, no al arrancar: cambiar un secreto no pide reiniciar y no viven
    en memoria más que lo que dura la ejecución. Si el fichero no se puede leer, la ejecución no
    arranca: check fallido con el motivo (y aviso, ADR 0023), en vez de correr sin ellos y fallar
