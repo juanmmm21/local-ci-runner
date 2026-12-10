@@ -51,6 +51,19 @@ pub const SLOT_LABEL: &str = "lcr.slot";
 /// comandos (`RUNNER_TEMP`), el JSON del evento y el `HOME` de esas acciones.
 pub const SHARED_DIRS: [&str; 3] = [RUNNER_TEMP_DIR, "/github/workflow", ACTION_HOME_DIR];
 
+/// Capacidades de root que Docker da por defecto y que se le quitan a todo contenedor de `lcr`
+/// (ADR 0024). `NET_RAW` permite fabricar paquetes a mano (suplantar ARP o DNS en la red del
+/// PC); `ping` no la necesita porque Docker abre `net.ipv4.ping_group_range`. `MKNOD` crea
+/// ficheros de dispositivo, que un build no usa.
+pub const DROPPED_CAPABILITIES: [&str; 2] = ["NET_RAW", "MKNOD"];
+
+fn dropped_capabilities() -> Vec<String> {
+    DROPPED_CAPABILITIES
+        .iter()
+        .map(|capability| (*capability).to_owned())
+        .collect()
+}
+
 /// Rutas habituales del socket de Docker (normal y rootless) que un workspace nunca puede contener.
 const DOCKER_SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/docker.sock"];
 
@@ -72,8 +85,9 @@ pub enum ExecError {
     ReadFile { path: String, reason: String },
     #[error("docker did not report the exit code of `{0}`")]
     MissingExitCode(String),
-    #[error("the Docker `bridge` network has no IPv4 gateway: {0}")]
-    NoBridgeGateway(String),
+    /// El nombre va fijo en el mensaje: es [`crate::network::JOB_NETWORK`].
+    #[error("the Docker network `lcr-jobs` for jobs cannot be used: {0}")]
+    JobNetwork(String),
     #[error("docker could not {action}: {source}")]
     Docker {
         action: String,
@@ -219,6 +233,8 @@ impl ContainerSpec {
             init: Some(true),
             // El borrado lo hace `lcr` explícitamente; con auto_remove competirían los dos.
             auto_remove: Some(false),
+            cap_drop: Some(dropped_capabilities()),
+            network_mode: Some(crate::network::JOB_NETWORK.to_owned()),
             mounts: Some(
                 std::iter::once(Mount {
                     target: Some(WORKSPACE_DIR.to_owned()),
@@ -465,35 +481,55 @@ impl Engine {
         })
     }
 
-    /// IPv4 de la pasarela de la red `bridge` (la de `docker0`), donde está el PC visto desde los
-    /// contenedores de los jobs: ahí escucha el servicio de resultados (ADR 0007) sin abrir nada
-    /// a la red de casa.
-    pub async fn bridge_gateway(&self) -> Result<Ipv4Addr, ExecError> {
-        let network = self
-            .docker
-            .inspect_network(
-                "bridge",
-                None::<bollard::query_parameters::InspectNetworkOptions>,
-            )
-            .await
-            .map_err(|error| ExecError::docker("inspect the `bridge` network", error))?;
-        let gateways: Vec<String> = network
-            .ipam
-            .and_then(|ipam| ipam.config)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|config| config.gateway)
-            .collect();
-        gateways
-            .iter()
-            .find_map(|gateway| gateway.parse::<Ipv4Addr>().ok())
-            .ok_or_else(|| {
-                ExecError::NoBridgeGateway(if gateways.is_empty() {
-                    "none configured".to_owned()
-                } else {
-                    gateways.join(", ")
-                })
-            })
+    /// Se asegura de que existe la red propia de los jobs (ADR 0024), creándola si falta, y
+    /// devuelve su pasarela IPv4: ahí está el PC visto desde los jobs y ahí escucha el servicio
+    /// de resultados (ADR 0007) sin abrir nada a la red de casa.
+    pub async fn job_network(&self) -> Result<Ipv4Addr, ExecError> {
+        let inspect = || async {
+            self.docker
+                .inspect_network(
+                    crate::network::JOB_NETWORK,
+                    None::<bollard::query_parameters::InspectNetworkOptions>,
+                )
+                .await
+        };
+        let network = match inspect().await {
+            Ok(network) => network,
+            Err(DockerError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
+                match self
+                    .docker
+                    .create_network(crate::network::network_request())
+                    .await
+                {
+                    Ok(_) => {}
+                    // Otro proceso `lcr` la ha creado a la vez: vale la suya si está bien hecha.
+                    Err(DockerError::DockerResponseServerError {
+                        status_code: 409, ..
+                    }) => {}
+                    Err(error) => {
+                        return Err(ExecError::docker(
+                            format!("create the `{}` network", crate::network::JOB_NETWORK),
+                            error,
+                        ));
+                    }
+                }
+                inspect().await.map_err(|error| {
+                    ExecError::docker(
+                        format!("inspect the `{}` network", crate::network::JOB_NETWORK),
+                        error,
+                    )
+                })?
+            }
+            Err(error) => {
+                return Err(ExecError::docker(
+                    format!("inspect the `{}` network", crate::network::JOB_NETWORK),
+                    error,
+                ));
+            }
+        };
+        crate::network::check_network(&network).map_err(ExecError::JobNetwork)
     }
 
     /// Descarga la imagen solo si no está ya en el PC.
@@ -781,6 +817,8 @@ impl Engine {
     /// el error: nunca queda un contenedor a medias.
     pub async fn start(&self, spec: &ContainerSpec) -> Result<JobContainer, ExecError> {
         let workspace = checked_workspace(&spec.workspace)?;
+        // Barato (una inspección) y evita que el job acabe en otra red si alguien la ha borrado.
+        self.job_network().await?;
         let mounts = checked_mounts(&spec.read_only_mounts)?;
         let mut body = spec.create_body(&workspace, &mounts, std::process::id())?;
         let host_cpus = std::thread::available_parallelism().map_or(1, usize::from);
@@ -1190,6 +1228,7 @@ impl JobContainer {
             pids_limit: Some(i64::from(self.limits.pids)),
             init: Some(true),
             auto_remove: Some(false),
+            cap_drop: Some(dropped_capabilities()),
             // Hereda los montajes ya comprobados del job (con su modo, así que el código de las
             // acciones sigue siendo de solo lectura) y nada más: ni socket ni carpetas nuevas.
             volumes_from: Some(vec![self.id.clone()]),
@@ -1552,6 +1591,15 @@ mod tests {
         assert_eq!(host.memory_swap, host.memory);
         assert_eq!(host.pids_limit, Some(4_096));
         assert_eq!(host.auto_remove, Some(false));
+        assert_eq!(host.network_mode.as_deref(), Some("lcr-jobs"));
+        assert_eq!(
+            host.cap_drop,
+            Some(vec!["NET_RAW".to_owned(), "MKNOD".to_owned()])
+        );
+        assert_eq!(
+            host.security_opt,
+            Some(vec!["no-new-privileges".to_owned()])
+        );
         assert_eq!(host.binds, None);
         let mounts = host.mounts.expect("mounts");
         assert_eq!(mounts.len(), 1 + SHARED_DIRS.len());

@@ -144,7 +144,7 @@ fn log_text(result: &JobResult) -> String {
 async fn artifacts_travel_between_the_jobs_of_a_run() {
     let engine = Engine::connect().await.expect("docker");
     engine.ensure_image(RUNNER_IMAGE).await.expect("image");
-    let gateway = engine.bridge_gateway().await.expect("gateway");
+    let gateway = engine.job_network().await.expect("gateway");
     let base = std::env::temp_dir().join(format!("lcr-test-artifacts-{}", std::process::id()));
     let server = ResultsServer::start(gateway.into(), &base.join("results"))
         .await

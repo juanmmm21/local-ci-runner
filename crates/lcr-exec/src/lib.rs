@@ -15,6 +15,7 @@ pub mod file_commands;
 mod hash_files;
 pub mod image;
 pub mod job;
+pub mod network;
 pub mod shell;
 pub mod step;
 pub mod workflow_commands;
@@ -24,9 +25,9 @@ pub use actions::{
     container_action_root, load_action, short_sha,
 };
 pub use container::{
-    ACTIONS_DIR, ContainerSpec, Engine, ExecError, ExecRequest, FileToWrite, ImageStatus,
-    JobContainer, OutputLine, OutputStream, PruneReport, ReadOnlyMount, ResourceLimits,
-    WORKSPACE_DIR, cpu_set,
+    ACTIONS_DIR, ContainerSpec, DROPPED_CAPABILITIES, Engine, ExecError, ExecRequest, FileToWrite,
+    ImageStatus, JobContainer, OutputLine, OutputStream, PruneReport, ReadOnlyMount,
+    ResourceLimits, WORKSPACE_DIR, cpu_set,
 };
 pub use context::{
     ActionsRuntime, CheckoutSkip, DEFAULT_JOB_TIMEOUT, JobEnvironment, MatrixPosition, NodeRuntime,
@@ -45,6 +46,7 @@ pub use job::{
     CANCEL_GRACE, CancelHandle, CancelToken, JobConclusion, JobError, JobEvent, JobResult,
     StepResult, run_job,
 };
+pub use network::{JOB_BRIDGE, JOB_NETWORK};
 pub use shell::{ShellCommand, ShellError};
 pub use step::{FILE_COMMANDS_READ_LIMIT, StepRun, kill_step, prepare_job_files, run_step};
 pub use workflow_commands::{

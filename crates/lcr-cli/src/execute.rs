@@ -723,14 +723,15 @@ pub fn prune_actions_cache(server: &ResultsServer, max_bytes: u64) {
     }
 }
 
-/// Arranca el servicio de resultados (caché y artefactos, ADR 0007) en la pasarela de Docker. Si
+/// Arranca el servicio de resultados (caché y artefactos, ADR 0007) en la pasarela de la red de
+/// los jobs (ADR 0024). Si
 /// no se puede, los jobs corren igual y sus acciones de caché avisan de que no hay servicio.
 pub async fn start_results(engine: &Engine) -> Option<ResultsServer> {
     let Some(root) = cache_dir().map(|cache| cache.join("lcr").join("results")) else {
         println!("[lcr] no cache or artifacts: cannot find a cache directory (set HOME)");
         return None;
     };
-    let gateway = match engine.bridge_gateway().await {
+    let gateway = match engine.job_network().await {
         Ok(gateway) => gateway,
         Err(error) => {
             println!("[lcr] no cache or artifacts: {error}");

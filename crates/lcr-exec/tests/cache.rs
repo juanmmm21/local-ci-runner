@@ -126,7 +126,7 @@ async fn actions_cache_saves_and_restores_through_the_results_service() {
     let engine = Engine::connect().await.expect("docker");
     engine.ensure_image(RUNNER_IMAGE).await.expect("image");
     engine.ensure_image("alpine:3").await.expect("image");
-    let gateway = engine.bridge_gateway().await.expect("gateway");
+    let gateway = engine.job_network().await.expect("gateway");
     let root = std::env::temp_dir().join(format!("lcr-test-results-{}", std::process::id()));
     let server = ResultsServer::start(gateway.into(), &root)
         .await
