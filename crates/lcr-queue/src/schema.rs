@@ -110,6 +110,15 @@ CREATE TABLE run_seeds (
     seed TEXT NOT NULL
 );
 "#,
+    r#"
+CREATE TABLE schedule_marks (
+    repository TEXT NOT NULL,
+    workflow_path TEXT NOT NULL,
+    cron TEXT NOT NULL,
+    checked_until INTEGER NOT NULL,
+    PRIMARY KEY (repository, workflow_path, cron)
+) WITHOUT ROWID;
+"#,
 ];
 
 /// Versión del esquema que entiende este `lcr`.

@@ -12,6 +12,7 @@ mod groups;
 mod listing;
 mod model;
 mod recorder;
+mod schedule_marks;
 mod scheduler;
 mod schema;
 mod seeds;
@@ -26,6 +27,7 @@ pub use model::{
     StoredStep, conclude_run,
 };
 pub use recorder::JobRecorder;
+pub use schedule_marks::ScheduleMark;
 pub use scheduler::{Decision, Limits, ScheduleError, Scheduler, Unit, UnitId};
 pub use schema::SCHEMA_VERSION;
 pub use seeds::StoredSeed;
