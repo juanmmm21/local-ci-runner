@@ -98,6 +98,7 @@ async fn run_after(
         dep_cache: None,
         checks: None,
         job_tokens: None,
+        secrets: None,
         slots: None,
         job_groups: Some(groups),
         debug: false,

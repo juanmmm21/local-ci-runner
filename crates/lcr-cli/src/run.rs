@@ -15,10 +15,11 @@ use serde_json::{Value as JsonValue, json};
 use crate::checkout::{Checkout, inspect};
 use crate::checks::{CheckReporter, CheckTarget};
 use crate::execute::{
-    JobWorkspace, Shared, base_contexts, dependency_cache, drive, failed_units,
+    JobWorkspace, RunSecrets, Shared, base_contexts, dependency_cache, drive, failed_units,
     prune_actions_cache, prune_dependency_caches, start_results, summary_line,
 };
 use crate::history::History;
+use crate::secrets::Secrets;
 
 pub const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
@@ -35,6 +36,8 @@ pub struct RunArgs {
     pub bind: bool,
     pub debug: bool,
     pub inputs: Vec<String>,
+    /// Fichero de secretos (ADR 0026): `lcr run` es Juan en su propio checkout, de confianza.
+    pub secrets_file: Option<PathBuf>,
     /// Jobs a la vez como mucho; `None` para el valor por defecto ([`default_max_jobs`]).
     pub max_jobs: Option<usize>,
     /// `None` para no guardar historial.
@@ -94,6 +97,16 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         }
     };
     let inputs = dispatch_inputs(workflow, &args.event, &args.inputs)?;
+    let secrets = args
+        .secrets_file
+        .as_deref()
+        .map(|path| {
+            let values =
+                Secrets::load(path).map_err(|problem| format!("--secrets-file: {problem}"))?;
+            println!("[lcr] {} secret(s) from {}", values.len(), path.display());
+            Ok::<_, String>(RunSecrets { values, note: None })
+        })
+        .transpose()?;
     let run = run_info(workflow, args, &workspace, checkout.as_ref(), &inputs);
     let checks = match &args.checks {
         Some(target) => {
@@ -165,6 +178,7 @@ async fn run_async(workflow: &Workflow, args: &RunArgs) -> Result<(), String> {
         dep_cache: dep_cache.as_ref(),
         checks: checks.as_ref(),
         job_tokens: None,
+        secrets: secrets.as_ref(),
         slots: None,
         job_groups: None,
         debug: args.debug,

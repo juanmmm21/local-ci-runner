@@ -37,3 +37,7 @@ name = "juanmmm21/local-ci-runner"
 name = "juanmmm21/rvscope"
 # Only these files of .github/workflows; without it, all of them.
 workflows = ["ci.yml"]
+# Repository secrets for `secrets.NAME`, one `NAME = "value"` per line, in a file only you can
+# read (chmod 600). Only pushes and pull requests from branches of the repository get them;
+# pull requests from forks and Dependabot branches never do. Read on every run.
+secrets = "~/.config/lcr/secrets/rvscope.toml"

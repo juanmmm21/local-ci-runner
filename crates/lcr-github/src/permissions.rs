@@ -79,8 +79,9 @@ pub enum DropReason {
     NoAppEquivalent,
     /// La instalación de la App no tiene tanto; `granted` es lo que se queda.
     NotGrantedToApp { requested: Access, granted: Access },
-    /// Pedía escritura, pero el job es de un pull request de un fork: se queda en lectura.
-    ForkReadOnly,
+    /// Pedía escritura, pero el código no es de confianza (pull request de un fork o rama de
+    /// Dependabot): se queda en lectura.
+    UntrustedReadOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,9 +110,9 @@ impl std::fmt::Display for DroppedPermission {
                 requested.as_str(),
                 granted.as_str()
             ),
-            DropReason::ForkReadOnly => write!(
+            DropReason::UntrustedReadOnly => write!(
                 formatter,
-                "`{scope}: write` lowered to `read`: pull requests from forks get a read-only token"
+                "`{scope}: write` lowered to `read`: pull requests from forks and Dependabot get a read-only token"
             ),
         }
     }
@@ -147,7 +148,7 @@ impl JobTokenPermissions {
                 *access = Access::Read;
                 self.dropped.push(DroppedPermission {
                     scope: name.replace('_', "-"),
-                    reason: DropReason::ForkReadOnly,
+                    reason: DropReason::UntrustedReadOnly,
                 });
             }
         }
@@ -387,7 +388,7 @@ mod tests {
         assert_eq!(result.dropped.len(), 1);
         assert_eq!(
             result.dropped[0].to_string(),
-            "`checks: write` lowered to `read`: pull requests from forks get a read-only token"
+            "`checks: write` lowered to `read`: pull requests from forks and Dependabot get a read-only token"
         );
     }
 }

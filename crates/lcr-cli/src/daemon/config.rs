@@ -26,6 +26,9 @@ pub struct RepoConfig {
     pub name: String,
     /// Solo estos ficheros de `.github/workflows` (`ci.yml`); vacío, todos.
     pub workflows: Vec<String>,
+    /// Fichero de secretos del repo (ADR 0026). Se lee en cada ejecución de confianza, así que
+    /// cambiarlo no pide reiniciar; las de forks y Dependabot ni lo abren.
+    pub secrets: Option<PathBuf>,
 }
 
 impl RepoConfig {
@@ -120,6 +123,7 @@ struct RawRepo {
     name: String,
     #[serde(default)]
     workflows: Vec<String>,
+    secrets: Option<String>,
 }
 
 impl DaemonConfig {
@@ -169,7 +173,7 @@ impl DaemonConfig {
             .repo
             .into_iter()
             .enumerate()
-            .map(|(index, repo)| repo_config(index, repo))
+            .map(|(index, repo)| repo_config(index, repo, base))
             .collect::<Result<Vec<_>, _>>()?;
         if repos.is_empty() {
             return Err(error(
@@ -242,7 +246,7 @@ pub fn default_config_path() -> PathBuf {
     crate::github::default_key_path().with_file_name("daemon.toml")
 }
 
-fn repo_config(index: usize, repo: RawRepo) -> Result<RepoConfig, ConfigError> {
+fn repo_config(index: usize, repo: RawRepo, base: &PathBase) -> Result<RepoConfig, ConfigError> {
     let field = format!("repo[{index}].name");
     let (owner, name) = repo
         .name
@@ -264,6 +268,10 @@ fn repo_config(index: usize, repo: RawRepo) -> Result<RepoConfig, ConfigError> {
     Ok(RepoConfig {
         owner: owner.to_owned(),
         name: name.to_owned(),
+        secrets: repo
+            .secrets
+            .map(|path| resolve_path(&path, base, &format!("repo[{index}].secrets")))
+            .transpose()?,
         workflows: repo.workflows,
     })
 }
@@ -383,6 +391,7 @@ name = "juanmmm21/local-ci-runner"
                 owner: "juanmmm21".into(),
                 name: "local-ci-runner".into(),
                 workflows: vec![],
+                secrets: None,
             }]
         );
         assert!(config.repos[0].watches_workflow("anything.yml"));
@@ -454,9 +463,15 @@ workflows = ["ci.yml", "lint.yaml"]
 
 [[repo]]
 name = "juanmmm21/rvscope"
+secrets = "secrets/rvscope.toml"
 "#,
         )
         .unwrap();
+        assert_eq!(config.repos[0].secrets, None);
+        assert_eq!(
+            config.repos[1].secrets,
+            Some(PathBuf::from("/etc/lcr/secrets/rvscope.toml"))
+        );
         assert_eq!(
             config.app_key,
             PathBuf::from("/home/juan/.config/lcr/key.pem")
@@ -487,6 +502,10 @@ name = "juanmmm21/rvscope"
         assert_eq!(
             field_of(&format!("app-id = 1\npoll-interval = 5{repo}")),
             "poll-interval"
+        );
+        assert_eq!(
+            field_of(&format!("app-id = 1{repo}secrets = \"\"\n")),
+            "repo[0].secrets"
         );
         assert_eq!(
             field_of(&format!("app-id = 1\nmax-jobs = 0{repo}")),

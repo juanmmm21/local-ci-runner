@@ -32,6 +32,7 @@ use crate::checkout::{Checkout, copy_checkout};
 use crate::checks::{CheckReporter, JobLog, check_conclusion, job_output, not_run_output};
 use crate::history::History;
 use crate::job_groups::{Claimant, Entry, JobGroups, Turn};
+use crate::secrets::Secrets;
 use crate::size::format_size;
 
 /// De dónde sale la carpeta que ve cada job en `/github/workspace`.
@@ -58,8 +59,15 @@ pub struct JobTokens {
     pub installation: Installation,
     /// Nombre del repo sin dueño: el token solo vale para él.
     pub repository: String,
-    /// Pull request de un fork: token de solo lectura, como en GitHub.
+    /// Código del que no se fía (fork o Dependabot): token de solo lectura, como en GitHub.
     pub read_only: bool,
+}
+
+/// Secretos que reciben los jobs de una ejecución (ADR 0026).
+pub struct RunSecrets {
+    pub values: Secrets,
+    /// Línea para el log y el check de cada job: cuántos hay o por qué no llegan.
+    pub note: Option<String>,
 }
 
 /// Lo que comparten todos los jobs de una ejecución.
@@ -75,6 +83,8 @@ pub struct Shared<'a> {
     pub dep_cache: Option<&'a DependencyCache>,
     pub checks: Option<&'a CheckReporter>,
     pub job_tokens: Option<&'a JobTokens>,
+    /// `None`: ningún secreto, como un repo sin secretos en GitHub.
+    pub secrets: Option<&'a RunSecrets>,
     /// Plazas de jobs de todo el proceso: el demonio corre varias ejecuciones a la vez y el
     /// límite de jobs es para todas juntas.
     pub slots: Option<&'a Semaphore>,
@@ -493,6 +503,15 @@ async fn run_unit_inner(
         },
         None => None,
     };
+    if let Some(secrets) = shared.secrets {
+        environment.set_secrets(secrets.values.to_map());
+        if let Some(note) = &secrets.note {
+            printer.line(&format!("  [lcr] {note}"));
+            if let Some(log) = check_log.as_deref_mut() {
+                log.note(note);
+            }
+        }
+    }
     // Se revoca al soltarlo, al acabar el job.
     let access = match shared.results {
         Some(server) => match server.grant(job_grant(shared.run)) {

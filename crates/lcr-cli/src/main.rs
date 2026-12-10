@@ -6,6 +6,7 @@ mod github;
 mod history;
 mod job_groups;
 mod run;
+mod secrets;
 mod size;
 mod status;
 mod stop;
@@ -88,6 +89,10 @@ enum Command {
         /// `workflow_dispatch` input (repeatable).
         #[arg(long = "input", value_name = "NAME=VALUE")]
         inputs: Vec<String>,
+        /// Secrets for `secrets.NAME`: a TOML file with one `NAME = "value"` per line that only
+        /// you can read (chmod 600). Their values are masked in the log and never saved.
+        #[arg(long, value_name = "PATH")]
+        secrets_file: Option<PathBuf>,
         /// Do not save this run in the history (runs, jobs, steps and logs).
         #[arg(long, conflicts_with = "state_db")]
         no_history: bool,
@@ -289,6 +294,7 @@ fn main() -> ExitCode {
             debug,
             max_jobs,
             inputs,
+            secrets_file,
             no_history,
             state_db,
             no_dep_cache,
@@ -310,6 +316,7 @@ fn main() -> ExitCode {
                     bind,
                     debug,
                     inputs,
+                    secrets_file,
                     max_jobs: max_jobs.map(usize::from),
                     dep_cache_max: (!no_dep_cache).then_some(dep_cache_max),
                     actions_cache_max,

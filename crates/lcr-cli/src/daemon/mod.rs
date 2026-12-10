@@ -13,6 +13,7 @@ pub mod firewall;
 pub mod group;
 pub mod notify;
 pub mod rerun;
+pub mod trust;
 pub mod unit;
 
 use std::collections::HashMap;
@@ -38,17 +39,19 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::checks::{CheckReporter, CheckSite, check_conclusion, not_run_output};
 use crate::execute::{
-    JobTokens, JobWorkspace, Shared, base_contexts, dependency_cache, drive, prune_actions_cache,
-    prune_dependency_caches, start_results, summary_line,
+    JobTokens, JobWorkspace, RunSecrets, Shared, base_contexts, dependency_cache, drive,
+    prune_actions_cache, prune_dependency_caches, start_results, summary_line,
 };
 use crate::history::History;
 use crate::job_groups::{JobGroups, RunGroupEvent};
 use crate::run::default_max_jobs;
+use crate::secrets::Secrets;
 use crate::size::format_size;
 
 pub use config::{DaemonConfig, RepoConfig, default_config_path};
 use event::{EventSite, check_sha, event_run_info};
 use rerun::{RERUN_WINDOW_DAYS, RunSeed, rerun_info, runs_to_repeat};
+use trust::Trust;
 
 /// Vueltas que se reintenta un evento que no se pudo atender (commit de fusión aún sin calcular,
 /// GitHub caído) antes de darlo por perdido.
@@ -1175,11 +1178,21 @@ impl<'a> Runner<'a> {
                 .dep_cache_max
                 .and_then(|_| dependency_cache(&repository, self.marks.clone()))
         };
+        let trust = Trust::of(from_fork, &run.git_ref, run.head_ref.as_deref());
         let job_tokens = JobTokens {
             app: self.app.clone(),
             installation,
             repository: name.to_owned(),
-            read_only: from_fork,
+            read_only: trust.read_only_token(),
+        };
+        let secrets = match run_secrets(&self.config.repos, &repository, trust) {
+            Ok(secrets) => secrets,
+            Err(reason) => {
+                let stored =
+                    report_unplanned(&checks, &run.workflow, history, &prefix, &reason).await;
+                self.notify_failure(&prefix, stored, Some(&reason)).await;
+                return;
+            }
         };
         let mut scheduler = match Scheduler::new(
             &workflow,
@@ -1212,6 +1225,7 @@ impl<'a> Runner<'a> {
             dep_cache: dep_cache.as_ref(),
             checks: Some(&checks),
             job_tokens: Some(&job_tokens),
+            secrets: secrets.as_ref(),
             slots: Some(&self.slots),
             job_groups: Some(&self.groups),
             debug: false,
@@ -1276,6 +1290,40 @@ impl<'a> Runner<'a> {
             eprintln!("warning: {problem}");
         }
     }
+}
+
+/// Los secretos del repo para una ejecución (ADR 0026). Al código que no es de confianza no se
+/// le abre ni el fichero, solo se le dice por qué no los tiene; un fichero que no se puede leer
+/// para la ejecución antes de arrancar nada. `None` si el repo no tiene fichero de secretos.
+fn run_secrets(
+    repos: &[RepoConfig],
+    repository: &str,
+    trust: Trust,
+) -> Result<Option<RunSecrets>, String> {
+    let Some(path) = repos
+        .iter()
+        .find(|repo| repo.full_name().eq_ignore_ascii_case(repository))
+        .and_then(|repo| repo.secrets.as_deref())
+    else {
+        return Ok(None);
+    };
+    if let Some(reason) = trust.withheld_reason() {
+        return Ok(Some(RunSecrets {
+            values: Secrets::default(),
+            note: Some(format!("repository secrets withheld: {reason}")),
+        }));
+    }
+    let values = Secrets::load(path)
+        .map_err(|problem| format!("cannot read the repository secrets: {problem}"))?;
+    let names = if values.is_empty() {
+        "none".to_owned()
+    } else {
+        values.names().collect::<Vec<_>>().join(", ")
+    };
+    Ok(Some(RunSecrets {
+        values,
+        note: Some(format!("repository secrets: {names}")),
+    }))
 }
 
 /// Sin plan no hay jobs: un check con el nombre del workflow cuenta por qué y la ejecución queda
@@ -1350,6 +1398,7 @@ mod tests {
             owner: "juanmmm21".into(),
             name: "demo".into(),
             workflows: workflows.iter().map(|name| (*name).to_owned()).collect(),
+            secrets: None,
         }
     }
 
@@ -1427,6 +1476,54 @@ mod tests {
                 .iter()
                 .all(|outcome| matches!(outcome.verdict, Verdict::Invalid(_)))
         );
+    }
+
+    #[test]
+    fn secrets_reach_trusted_runs_only_and_the_file_is_not_opened_otherwise() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lcr-run-secrets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.toml");
+        std::fs::write(&path, "B = \"2\"\nA = \"1\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut with_file = repo(&[]);
+        with_file.secrets = Some(path.clone());
+        let repos = [with_file];
+
+        let trusted = run_secrets(&repos, "JuanMMM21/Demo", Trust::Trusted)
+            .unwrap()
+            .unwrap();
+        assert_eq!(trusted.values.len(), 2);
+        assert_eq!(trusted.note.as_deref(), Some("repository secrets: A, B"));
+        assert!(
+            run_secrets(&repos, "juanmmm21/other", Trust::Trusted)
+                .unwrap()
+                .is_none()
+        );
+
+        // Ni se abre: un fichero roto no para la ejecución de un fork.
+        std::fs::write(&path, "not toml").unwrap();
+        for (trust, reason) in [
+            (Trust::Fork, "pull request from a fork"),
+            (Trust::Dependabot, "Dependabot branch"),
+        ] {
+            let withheld = run_secrets(&repos, "juanmmm21/demo", trust)
+                .unwrap()
+                .unwrap();
+            assert!(withheld.values.is_empty());
+            assert_eq!(
+                withheld.note,
+                Some(format!("repository secrets withheld: {reason}"))
+            );
+        }
+        let broken = run_secrets(&repos, "juanmmm21/demo", Trust::Trusted)
+            .err()
+            .unwrap();
+        assert!(
+            broken.starts_with("cannot read the repository secrets:"),
+            "{broken}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
