@@ -254,9 +254,13 @@ pub struct ActionsRuntime {
 impl ActionsRuntime {
     /// Variables que el runner oficial pone a las acciones (no a los `run`). Sin
     /// `ACTIONS_CACHE_SERVICE_V2`, `@actions/cache` usaría el protocolo v1, que ya no existe.
+    /// `ACTIONS_CACHE_URL` también hace falta: las `@actions/cache` 4.0 que llevan
+    /// `setup-python@v5` y compañía solo se creen que hay caché si existe, aunque luego hablen v2
+    /// con `ACTIONS_RESULTS_URL`. Una que solo sepa v1 recibe 404 y avisa, como sin ella.
     fn insert_into(&self, env: &mut Env) {
         env.insert("ACTIONS_RUNTIME_TOKEN".to_owned(), self.token.clone());
         env.insert("ACTIONS_RESULTS_URL".to_owned(), self.results_url.clone());
+        env.insert("ACTIONS_CACHE_URL".to_owned(), self.results_url.clone());
         env.insert("ACTIONS_CACHE_SERVICE_V2".to_owned(), "True".to_owned());
     }
 }
@@ -2697,7 +2701,7 @@ runs:
         assert_eq!(action.env["ACTIONS_RUNTIME_TOKEN"], runtime.token);
         assert_eq!(action.env["ACTIONS_RESULTS_URL"], runtime.results_url);
         assert_eq!(action.env["ACTIONS_CACHE_SERVICE_V2"], "True");
-        assert!(!action.env.contains_key("ACTIONS_CACHE_URL"));
+        assert_eq!(action.env["ACTIONS_CACHE_URL"], runtime.results_url);
         // Como en el runner oficial, un `run` no recibe el token.
         let run = prepare(&env, 0);
         assert!(!run.env.contains_key("ACTIONS_RUNTIME_TOKEN"));
