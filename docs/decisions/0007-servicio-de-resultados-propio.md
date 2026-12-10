@@ -43,7 +43,8 @@ este proyecto no hace.
    secreto: se enmascara en el log.
 4. **Variables, como el runner oficial.** `ACTIONS_RUNTIME_TOKEN`, `ACTIONS_RESULTS_URL` y
    `ACTIONS_CACHE_SERVICE_V2=True` van solo en el entorno de los pasos de acciones (JavaScript y
-   Docker, también dentro de compuestas), no en los `run`. No se pone `ACTIONS_CACHE_URL`.
+   Docker, también dentro de compuestas), no en los `run`. (`ACTIONS_CACHE_URL` se añadió
+   después: ver la revisión al final.)
 5. **Blobs.** Las URL «firmadas» son `http://<pasarela>:<puerto>/_lcr/blobs/<id>`, con un id
    aleatorio de 128 bits que vale de permiso (como una SAS) y tres tramos de ruta para que el SDK
    de Azure la acepte con host IP. El servidor implementa `Put Blob`, `Put Block` y
@@ -99,3 +100,13 @@ este proyecto no hace.
   conoce las ejecuciones de `lcr`: falla con la respuesta de la API, no se finge.
 - `actions/cache@v3` y anteriores (protocolo v1) y `upload-artifact@v3` siguen sin funcionar,
   igual que en GitHub, que los retiró.
+
+## Revisión (2026-12-10): también `ACTIONS_CACHE_URL`
+
+Al pasar la CI de Palo por lcr, `actions/setup-python@v5` (a26af69) avisó «The runner was not able
+to contact the cache service» y no guardó la caché de pip. La `@actions/cache` 4.0 que lleva
+dentro decide si hay caché mirando solo `ACTIONS_CACHE_URL`, aunque luego, con
+`ACTIONS_CACHE_SERVICE_V2`, hable v2 con `ACTIONS_RESULTS_URL`. El runner oficial pone las dos.
+Ahora lcr también pone `ACTIONS_CACHE_URL`, con la misma URL del servicio de resultados: los
+clientes con v2 siguen yendo por v2, y uno que solo sepa v1 recibe 404 y avisa, igual que antes.
+Probado: segunda pasada del job `ear` de Palo con «Cache hit» de pip.
