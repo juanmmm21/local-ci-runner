@@ -2,6 +2,7 @@
 //! que solo escribe las reglas; las carga quien tiene `sudo`, a mano o con la unidad del sistema
 //! que imprime `--unit`.
 
+use std::io::IsTerminal;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -136,11 +137,14 @@ pub fn firewall_command(args: &FirewallArgs) -> Result<(), String> {
     let ruleset = render_ruleset(JOB_BRIDGE, &RESULTS_PORTS);
     if args.unit {
         print!("{}", render_unit(&find_nft(), &ruleset)?);
-        // A la salida de error para que `> fichero` o `| sudo tee` guarden solo la unidad.
-        eprintln!(
-            "save it as /etc/systemd/system/{UNIT_NAME} and start it with \
-             `sudo systemctl daemon-reload && sudo systemctl enable --now {UNIT_NAME}`"
-        );
+        // Solo si la unidad sale por pantalla: con `| sudo tee` el aviso se mezclaba con la
+        // petición de contraseña y parecía que el comando se había quedado colgado.
+        if std::io::stdout().is_terminal() {
+            eprintln!(
+                "save it as /etc/systemd/system/{UNIT_NAME} and start it with \
+                 `sudo systemctl daemon-reload && sudo systemctl enable --now {UNIT_NAME}`"
+            );
+        }
     } else {
         print!("{ruleset}");
     }
