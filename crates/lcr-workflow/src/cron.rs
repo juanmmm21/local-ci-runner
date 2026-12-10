@@ -232,10 +232,9 @@ fn parse_field(text: &str, field: &Field) -> Result<u64, String> {
             (single, if step.is_some() { field.max } else { single })
         };
         let step = step.unwrap_or(1);
-        let mut current = start;
-        while current <= end {
+        // `step_by` no suma más allá de `end`: un paso enorme no desborda.
+        for current in (start..=end).step_by(usize::try_from(step).unwrap_or(usize::MAX)) {
             mask |= 1 << current;
-            current += step;
         }
     }
     Ok(mask)
@@ -389,6 +388,9 @@ mod tests {
             !odd.matches(at(2026, 12, 14, 2, 45)),
             "Monday is not listed"
         );
+        let huge_step = cron("5/4294967295 * * * *");
+        assert!(huge_step.matches(at(2026, 12, 10, 3, 5)));
+        assert!(!huge_step.matches(at(2026, 12, 10, 3, 0)));
         let range_step = cron("0 0-12/6 * * *");
         assert!(range_step.matches(at(2026, 12, 10, 12, 0)));
         assert!(!range_step.matches(at(2026, 12, 10, 18, 0)));
