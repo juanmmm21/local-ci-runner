@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod event;
+pub mod firewall;
 pub mod group;
 pub mod notify;
 pub mod rerun;

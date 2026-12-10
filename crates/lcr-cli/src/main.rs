@@ -198,6 +198,16 @@ enum DaemonCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Print the nftables rules that keep the jobs away from the home network, Tailscale and
+    /// the services of this machine: only the internet and lcr's own results service stay
+    /// open. lcr runs without root, so it only prints them: load them with
+    /// `lcr daemon firewall | sudo nft -f -`, or keep them across reboots with `--unit`.
+    Firewall {
+        /// Print a systemd system unit that loads the rules at boot, for
+        /// `/etc/systemd/system/lcr-firewall.service`.
+        #[arg(long)]
+        unit: bool,
+    },
     /// Send the failure notice of a saved run to the `[notify]` command, as the daemon does
     /// when a run fails: a way to try the command without waiting for something to break.
     Notify {
@@ -331,6 +341,10 @@ fn main() -> ExitCode {
             unit_dir,
             force,
         }),
+        Command::Daemon {
+            action: Some(DaemonCommand::Firewall { unit }),
+            ..
+        } => daemon::firewall::firewall_command(&daemon::firewall::FirewallArgs { unit }),
         Command::Daemon {
             action:
                 Some(DaemonCommand::Notify {
