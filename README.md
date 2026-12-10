@@ -361,7 +361,7 @@ you/your-repo#1 rust |   ✓ success in 32.0s
 you/your-repo#1 success (success 1)
 ```
 
-Unlike `lcr run`, each job starts from an empty workspace, as on GitHub, and its own `actions/checkout` downloads the code with the job's `GITHUB_TOKEN`. Pull requests run on GitHub's test merge commit (`refs/pull/<n>/merge`) and their checks show up on the head of the branch. Several runs go at once, and `max-jobs` caps the jobs of all of them together. Pull requests from forks get a read-only token and no dependency cache. A repository's snapshot is only saved once every run its changes started has finished, so a daemon stopped half-way runs those changes again when it comes back, and a change it cannot handle yet (a pull request whose merge commit GitHub is still preparing, or GitHub being unreachable) is retried on the next poll. Ctrl+C or SIGTERM cancels the running jobs, letting their `always()` steps run, closes their checks as cancelled and closes the runs still waiting for a concurrency group; a second signal quits at once.
+Unlike `lcr run`, each job starts from an empty workspace, as on GitHub, and its own `actions/checkout` downloads the code with the job's `GITHUB_TOKEN`. Pull requests run on GitHub's test merge commit (`refs/pull/<n>/merge`) and their checks show up on the head of the branch. Several runs go at once, and `max-jobs` caps the jobs of all of them together. Pull requests from forks get a read-only token, no secrets and no dependency cache. A repository's snapshot is only saved once every run its changes started has finished, so a daemon stopped half-way runs those changes again when it comes back, and a change it cannot handle yet (a pull request whose merge commit GitHub is still preparing, or GitHub being unreachable) is retried on the next poll. Ctrl+C or SIGTERM cancels the running jobs, letting their `always()` steps run, closes their checks as cancelled and closes the runs still waiting for a concurrency group; a second signal quits at once.
 
 The **Re-run** buttons of its checks work too. For a week after a run, the daemon keeps polling the app's check suite on its commit (a free `304` while nothing changes, and it picks those commits up again after a restart), and when a re-run is asked for it repeats every `lcr` run on that commit from the state database: the workflow as it was at that commit, the same event payload, and `github.run_attempt` one higher. A pull request from a fork is still treated as one when it runs again.
 
@@ -395,6 +395,20 @@ you/another-repo: push to refs/heads/main (00c8a70)
 ```
 
 A dry run never marks a change as handled, so the same changes are still there for a later run. Configuration mistakes name the field, such as `repo[1].workflows[0]`, and unknown keys are errors rather than silently ignored.
+
+### Give jobs their secrets
+
+Workflows that read `secrets.NAME` (a deploy token, an API key) get them from a TOML file per repository, named by `secrets` in its `[[repo]]` table. It holds one `NAME = "value"` per line (triple quotes for multi-line values such as keys) and must be readable by you alone, like an SSH key: a file other users can read is refused, and so are names GitHub would refuse (`GITHUB_` prefix, leading digit, other characters), empty values and duplicates that differ only in case.
+
+```toml
+[[repo]]
+name = "you/your-site"
+secrets = "~/.config/lcr/secrets/your-site.toml"   # chmod 600
+```
+
+Only code from the repository itself gets them, which is GitHub's rule: pushes and pull requests from its own branches. A pull request from a fork never does, and neither does a Dependabot branch, whose new dependency nobody has reviewed yet; both also get a read-only `GITHUB_TOKEN`. For them the file is not even opened. Every job's log and check say which secrets it got, by name, or why it got none (`repository secrets withheld: pull request from a fork`). The values are added to the job's mask before its first step, so they show up as `***` in the log, the check and the history, and they only reach a step that asks for them through an expression, as on GitHub. The file is read again for every run, so changing a secret needs no restart, and a file that cannot be read stops the run with a failed check that says why instead of running it without them.
+
+`lcr run --secrets-file PATH` takes the same file for a local run.
 
 ### Run it as a service
 
