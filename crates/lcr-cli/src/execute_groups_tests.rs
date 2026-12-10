@@ -85,8 +85,13 @@ async fn run_after(
         engine: &tools.engine,
         actions: &tools.actions,
         run: &run,
+        // Un nombre por prueba: las dos corren a la vez en el mismo proceso con los mismos ids
+        // de ejecución, y con el mismo nombre una borraba la carpeta de trabajo de la otra.
         workspace: JobWorkspace::Empty {
-            name: "demo".into(),
+            name: db.parent().and_then(Path::file_name).map_or_else(
+                || "demo".to_owned(),
+                |dir| dir.to_string_lossy().into_owned(),
+            ),
         },
         results: None,
         history: Some(&history),
