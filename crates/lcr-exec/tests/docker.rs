@@ -155,3 +155,88 @@ async fn orphans_of_dead_processes_are_removed_and_live_ones_kept() {
     alive.remove().await.expect("remove");
     std::fs::remove_dir_all(host_dir).expect("clean workspace");
 }
+
+/// Ejecuta `sh -c script` en el contenedor y devuelve su código de salida y su salida.
+async fn sh(container: &lcr_exec::JobContainer, script: &str) -> (i64, String) {
+    let argv = ["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+    let mut output = String::new();
+    let code = container
+        .exec(
+            &lcr_exec::ExecRequest {
+                argv: &argv,
+                env: &[],
+                working_dir: WORKSPACE_DIR,
+            },
+            |line| {
+                output.push_str(&line.text);
+                output.push('\n');
+            },
+        )
+        .await
+        .expect("exec");
+    (code, output)
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and network access"]
+async fn jobs_run_in_their_own_network_without_seeing_each_other() {
+    let engine = Engine::connect().await.expect("docker");
+    engine.ensure_image(TEST_IMAGE).await.expect("image");
+    let docker = Docker::connect_with_defaults().expect("docker");
+    let gateway = engine.job_network().await.expect("job network");
+    let first_dir = workspace("net-a");
+    let second_dir = workspace("net-b");
+    let first = engine
+        .start(&ContainerSpec::new(TEST_IMAGE, "net-a", first_dir.clone()))
+        .await
+        .expect("start a");
+    let second = engine
+        .start(&ContainerSpec::new(TEST_IMAGE, "net-b", second_dir.clone()))
+        .await
+        .expect("start b");
+
+    let info = docker
+        .inspect_container(second.id(), None::<InspectContainerOptions>)
+        .await
+        .expect("inspect");
+    let host = info.host_config.expect("host config");
+    assert_eq!(host.network_mode.as_deref(), Some(lcr_exec::JOB_NETWORK));
+    assert_eq!(
+        host.cap_drop,
+        Some(vec!["NET_RAW".to_owned(), "MKNOD".to_owned()])
+    );
+    let networks = info
+        .network_settings
+        .and_then(|settings| settings.networks)
+        .expect("networks");
+    assert_eq!(networks.len(), 1, "only the job network: {networks:?}");
+    let second_ip = networks[lcr_exec::JOB_NETWORK]
+        .ip_address
+        .clone()
+        .expect("ip");
+
+    // El segundo job escucha; el primero no llega a él, pero sí a internet.
+    let (code, _) = sh(&second, "nc -lk -p 8080 -e true >/dev/null 2>&1 &").await;
+    assert_eq!(code, 0);
+    let (code, _) = sh(&second, "nc -z -w2 127.0.0.1 8080").await;
+    assert_eq!(code, 0, "the listener is up inside its own job");
+    let (code, _) = sh(&first, &format!("nc -z -w2 {second_ip} 8080")).await;
+    assert_ne!(code, 0, "a job must not reach another job");
+    let (code, output) = sh(
+        &first,
+        "wget -q -T 10 -O /dev/null https://github.com && echo up",
+    )
+    .await;
+    assert_eq!(code, 0, "jobs need the internet: {output}");
+
+    // Sin `MKNOD`, aunque sea root; `ping` sigue funcionando sin `NET_RAW`.
+    let (code, _) = sh(&first, "mknod /tmp/null c 1 3").await;
+    assert_ne!(code, 0);
+    let (code, output) = sh(&first, &format!("ping -c1 -W2 {gateway}")).await;
+    assert_eq!(code, 0, "ping without NET_RAW: {output}");
+
+    first.remove().await.expect("remove a");
+    second.remove().await.expect("remove b");
+    std::fs::remove_dir_all(first_dir).expect("clean a");
+    std::fs::remove_dir_all(second_dir).expect("clean b");
+}
