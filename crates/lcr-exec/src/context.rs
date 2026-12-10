@@ -434,6 +434,8 @@ pub struct JobEnvironment {
     workspace: Option<PathBuf>,
     /// `github.token` y `secrets.GITHUB_TOKEN`, si el job tiene uno.
     github_token: Option<String>,
+    /// Secretos del repo (nombre en mayúsculas → valor), si la ejecución los recibe (ADR 0026).
+    secrets: IndexMap<String, String>,
     /// El workspace ya es el checkout del repo de la ejecución (`lcr run`): ver
     /// [`JobEnvironment::checkout_skip`].
     local_checkout: bool,
@@ -491,8 +493,8 @@ impl JobEnvironment {
                     .collect(),
             ),
         );
-        // Los secretos llegan con la GitHub App (Fase 5); hasta entonces cualquier
-        // `secrets.X` vale cadena vacía, igual que un secreto que no existe en GitHub.
+        // Sin secretos ni token, cualquier `secrets.X` vale cadena vacía, igual que un secreto
+        // que no existe en GitHub; los ponen `set_secrets` y `set_github_token`.
         contexts.insert("secrets", ExprValue::Object(IndexMap::new()));
         contexts.insert("inputs", inputs_context(workflow, run));
         if let Some(position) = matrix {
@@ -555,6 +557,7 @@ impl JobEnvironment {
             runtime: None,
             workspace: None,
             github_token: None,
+            secrets: IndexMap::new(),
             local_checkout: false,
             needs_status: needs.status,
         })
@@ -720,6 +723,7 @@ impl JobEnvironment {
             runtime: self.runtime.clone(),
             workspace: self.workspace.clone(),
             github_token: self.github_token.clone(),
+            secrets: self.secrets.clone(),
             local_checkout: self.local_checkout,
             needs_status: self.needs_status,
         };
@@ -806,12 +810,39 @@ impl JobEnvironment {
             "github",
             github_context(&self.run, &self.job.id, None, None, token.as_deref()),
         );
-        let mut secrets = IndexMap::new();
-        if let Some(token) = &token {
+        self.github_token = token;
+        self.refresh_secrets_context();
+    }
+
+    /// Secretos del repo para `secrets.NOMBRE` (nombres en mayúsculas). Solo los recibe una
+    /// ejecución de confianza; decidirlo es de quien llama (ADR 0026). Como en GitHub, no llegan
+    /// a ningún paso si el workflow no los pide, y dentro de una compuesta no se ven.
+    pub fn set_secrets(&mut self, secrets: IndexMap<String, String>) {
+        self.secrets = secrets
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .collect();
+        self.refresh_secrets_context();
+    }
+
+    /// Todo lo que el log del job tiene que tapar desde el principio: el token y los secretos.
+    pub fn secret_values(&self) -> impl Iterator<Item = &str> {
+        self.github_token
+            .as_deref()
+            .into_iter()
+            .chain(self.secrets.values().map(String::as_str))
+    }
+
+    fn refresh_secrets_context(&mut self) {
+        let mut secrets: IndexMap<String, ExprValue> = self
+            .secrets
+            .iter()
+            .map(|(name, value)| (name.clone(), ExprValue::string(value.clone())))
+            .collect();
+        if let Some(token) = &self.github_token {
             secrets.insert("GITHUB_TOKEN".to_owned(), ExprValue::string(token.clone()));
         }
         self.contexts.insert("secrets", ExprValue::Object(secrets));
-        self.github_token = token;
     }
 
     /// Marca que el workspace ya es el checkout del repo y commit de la ejecución, como en
@@ -2808,6 +2839,39 @@ jobs:
         env.set_github_token(Some(String::new()));
         assert_eq!(env.github_token(), None);
         assert_eq!(script(&prepare(&env, 0)), "echo \"[] []\"");
+    }
+
+    #[test]
+    fn repository_secrets_sit_next_to_the_token_and_are_all_masked() {
+        const SECRETS_WORKFLOW: &str = r#"
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "[${{ secrets.api_token }}] [${{ secrets.GITHUB_TOKEN }}] [${{ secrets.MISSING }}]"
+        env:
+          API: ${{ secrets.API_TOKEN }}
+"#;
+        let mut env = job_env(SECRETS_WORKFLOW, "build");
+        env.set_secrets(IndexMap::from([
+            ("API_TOKEN".to_owned(), "s3cr3t".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+        ]));
+        // El orden de las llamadas da igual: el token no borra los secretos ni al revés.
+        env.set_github_token(Some("ghs_job".to_owned()));
+        let prepared = prepare(&env, 0);
+        assert_eq!(script(&prepared), "echo \"[s3cr3t] [ghs_job] []\"");
+        assert_eq!(prepared.env["API"], "s3cr3t");
+        assert!(!prepared.env.contains_key("API_TOKEN"));
+        assert_eq!(
+            env.secret_values().collect::<Vec<_>>(),
+            ["ghs_job", "s3cr3t"]
+        );
+
+        env.set_secrets(IndexMap::new());
+        assert_eq!(script(&prepare(&env, 0)), "echo \"[] [ghs_job] []\"");
+        assert_eq!(env.secret_values().collect::<Vec<_>>(), ["ghs_job"]);
     }
 
     #[test]

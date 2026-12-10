@@ -622,7 +622,7 @@ async fn drive(
             job.actions_runtime()
                 .map(|runtime| runtime.token.as_str())
                 .into_iter()
-                .chain(job.github_token()),
+                .chain(job.secret_values()),
         ),
         results: Vec::with_capacity(step_count),
         messages: Vec::new(),
