@@ -22,7 +22,7 @@ use lcr_exec::{
 };
 use lcr_github::{GithubApp, GithubError, Installation, InstallationToken, job_token_permissions};
 use lcr_queue::{Decision, JobId, NewJob, RunId, Scheduler, Unit, UnitId};
-use lcr_results::{JobGrant, ResultsServer};
+use lcr_results::{JobGrant, RESULTS_PORTS, ResultsServer};
 use lcr_workflow::expr::{Contexts, ExprValue};
 use lcr_workflow::{DispatchInputs, Workflow};
 use serde_json::json;
@@ -724,8 +724,7 @@ pub fn prune_actions_cache(server: &ResultsServer, max_bytes: u64) {
 }
 
 /// Arranca el servicio de resultados (caché y artefactos, ADR 0007) en la pasarela de la red de
-/// los jobs (ADR 0024). Si
-/// no se puede, los jobs corren igual y sus acciones de caché avisan de que no hay servicio.
+/// los jobs (ADR 0024) y en uno de los puertos que abre su cortafuegos (ADR 0025). Si no se puede, los jobs corren igual y sus acciones de caché avisan de que no hay servicio.
 pub async fn start_results(engine: &Engine) -> Option<ResultsServer> {
     let Some(root) = cache_dir().map(|cache| cache.join("lcr").join("results")) else {
         println!("[lcr] no cache or artifacts: cannot find a cache directory (set HOME)");
@@ -738,7 +737,7 @@ pub async fn start_results(engine: &Engine) -> Option<ResultsServer> {
             return None;
         }
     };
-    match ResultsServer::start(gateway.into(), &root).await {
+    match ResultsServer::start(gateway.into(), RESULTS_PORTS, &root).await {
         Ok(server) => Some(server),
         Err(error) => {
             println!("[lcr] no cache or artifacts: {error}");

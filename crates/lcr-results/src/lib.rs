@@ -15,6 +15,6 @@ pub use artifact::{Artifact, ArtifactStore, DEFAULT_RETENTION_DAYS, NewArtifact,
 pub use blob::{BlockRef, parse_block_list};
 pub use cache::{CacheEntry, CachePrune, CacheStore, FoundEntry, MAX_ENTRY_BYTES, select_entry};
 pub use error::ResultsError;
-pub use server::{JobAccess, JobGrant, ResultsServer};
+pub use server::{JobAccess, JobGrant, RESULTS_PORTS, ResultsServer};
 pub use time::{format_rfc3339, parse_rfc3339};
 pub use token::{backend_ids, issue_token};

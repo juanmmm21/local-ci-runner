@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -39,6 +40,11 @@ const MAX_KEY_LENGTH: usize = 512;
 const MAX_BLOCK_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// Lo que manda `upload-artifact` cuando el contenido es un zip.
 const ZIP_MIME: &str = "application/zip";
+
+/// Puertos donde escucha el servicio, el primero libre. Son fijos para que el cortafuegos de la
+/// red de los jobs (ADR 0025) pueda abrir solo estos; hay diez para que `lcr run` conviva con el
+/// demonio y con alguna otra ejecución a mano.
+pub const RESULTS_PORTS: RangeInclusive<u16> = 47100..=47109;
 
 /// A qué tiene derecho el token de un job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,17 +94,17 @@ pub struct ResultsServer {
 }
 
 impl ResultsServer {
-    /// Arranca el servicio en `ip` (la pasarela de Docker; `127.0.0.1` en las pruebas) y un
-    /// puerto libre, con el almacén en `root`.
-    pub async fn start(ip: IpAddr, root: &Path) -> Result<Self, ResultsError> {
+    /// Arranca el servicio en `ip` (la pasarela de la red de los jobs; `127.0.0.1` en las
+    /// pruebas), en el primer puerto libre de `ports` (`0..=0`: uno cualquiera), con el almacén en
+    /// `root`.
+    pub async fn start(
+        ip: IpAddr,
+        ports: RangeInclusive<u16>,
+        root: &Path,
+    ) -> Result<Self, ResultsError> {
         let cache = CacheStore::open(root)?;
         let artifacts = ArtifactStore::open(root, now_millis())?;
-        let listener = TcpListener::bind((ip, 0))
-            .await
-            .map_err(|source| ResultsError::Bind {
-                addr: ip.to_string(),
-                source,
-            })?;
+        let listener = bind_first_free(ip, ports).await?;
         let addr: SocketAddr = listener.local_addr().map_err(|source| ResultsError::Bind {
             addr: ip.to_string(),
             source,
@@ -199,6 +205,38 @@ impl ResultsServer {
             None => Ok(()),
         }
     }
+}
+
+/// El primer puerto de `ports` en el que se puede escuchar. Solo se salta los ocupados: otro
+/// error (la IP no es del PC, por ejemplo) no se arregla probando el siguiente.
+async fn bind_first_free(
+    ip: IpAddr,
+    ports: RangeInclusive<u16>,
+) -> Result<TcpListener, ResultsError> {
+    let label = if ports.start() == ports.end() {
+        format!("{ip}:{}", ports.start())
+    } else {
+        format!("{ip}:{}-{}", ports.start(), ports.end())
+    };
+    let mut last_error = None;
+    for port in ports {
+        match TcpListener::bind((ip, port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => last_error = Some(error),
+            Err(source) => {
+                return Err(ResultsError::Bind {
+                    addr: label,
+                    source,
+                });
+            }
+        }
+    }
+    Err(ResultsError::Bind {
+        addr: label,
+        source: last_error.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the port range is empty")
+        }),
+    })
 }
 
 impl Drop for ResultsServer {

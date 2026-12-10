@@ -128,7 +128,7 @@ async fn actions_cache_saves_and_restores_through_the_results_service() {
     engine.ensure_image("alpine:3").await.expect("image");
     let gateway = engine.job_network().await.expect("gateway");
     let root = std::env::temp_dir().join(format!("lcr-test-results-{}", std::process::id()));
-    let server = ResultsServer::start(gateway.into(), &root)
+    let server = ResultsServer::start(gateway.into(), 0..=0, &root)
         .await
         .expect("server");
 

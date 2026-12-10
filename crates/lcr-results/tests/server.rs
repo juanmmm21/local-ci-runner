@@ -24,7 +24,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 async fn start(root: &Path) -> ResultsServer {
-    ResultsServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), root)
+    ResultsServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0..=0, root)
         .await
         .expect("server")
 }

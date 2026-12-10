@@ -147,7 +147,7 @@ async fn upload(access: &JobAccess, name: &str, mime: &str, content: &[u8]) -> S
 #[tokio::test]
 async fn artifacts_are_shared_by_the_jobs_of_a_run_and_downloaded_as_uploaded() {
     let root = temp_root("roundtrip");
-    let server = ResultsServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), &root)
+    let server = ResultsServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0..=0, &root)
         .await
         .expect("server");
     let build = grant(&server, 41);
@@ -279,7 +279,7 @@ async fn artifacts_are_shared_by_the_jobs_of_a_run_and_downloaded_as_uploaded() 
 #[tokio::test]
 async fn raw_files_keep_their_type_and_name_and_bad_uploads_are_refused() {
     let root = temp_root("raw");
-    let server = ResultsServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), &root)
+    let server = ResultsServer::start(IpAddr::V4(Ipv4Addr::LOCALHOST), 0..=0, &root)
         .await
         .expect("server");
     let job = grant(&server, 7);
