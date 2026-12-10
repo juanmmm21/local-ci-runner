@@ -339,6 +339,13 @@ fn action_references() {
 fn errors_point_at_the_field() {
     let base = |job: &str| format!("on: push\njobs:\n{job}");
     assert_eq!(
+        error_path(
+            "on:\n  schedule:\n    - cron: '0 4 * * 1'\n    - cron: '61 4 * * *'\n\
+             jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: echo\n"
+        ),
+        "on.schedule[1].cron"
+    );
+    assert_eq!(
         error_path(&base("  a:\n    runs-on: x\n    stepz: []\n")),
         "jobs.a.stepz"
     );

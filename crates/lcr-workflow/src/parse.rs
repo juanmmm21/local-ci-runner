@@ -135,6 +135,9 @@ fn parse_event_filter(
             check_keys(entry, &["cron"], &item_path)?;
             let cron = opt_string(entry, "cron", &item_path)?
                 .ok_or_else(|| invalid(&format!("{item_path}.cron"), "missing cron expression"))?;
+            // GitHub rechaza el workflow entero si un cron no se entiende.
+            crate::cron::CronSchedule::parse(&cron)
+                .map_err(|problem| invalid(&format!("{item_path}.cron"), &problem.to_string()))?;
             filter.cron.push(cron);
         }
         return Ok(filter);
