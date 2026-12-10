@@ -75,6 +75,7 @@ local-ci-runner/
 │   │   ├── src/needs.rs          the `needs` context and the status earlier jobs leave for `if:`
 │   │   ├── src/filter.rs         `on:` filter patterns (`*`, `**`, `?`, `+`, `[]`, `!`)
 │   │   ├── src/trigger.rs        whether a push or pull request triggers a workflow
+│   │   ├── src/cron.rs           `on.schedule` cron expressions and the last slot in a window
 │   │   └── src/plan.rs           run plan: jobs, check names, runs-on, job-level `if:`, strategy settings
 │   ├── lcr-exec/                 job execution in Docker
 │   │   ├── src/actions.rs        resolves `uses:` to a commit, downloads and caches actions
@@ -124,7 +125,7 @@ local-ci-runner/
 │       ├── src/checks.rs         each job's log and result as its check run
 │       ├── src/job_groups.rs     job-level concurrency groups shared between the daemon's runs
 │       ├── src/github.rs         `lcr github check` and `lcr github reruns`
-│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, running them, repeating re-runs, failure notices and its systemd unit
+│       ├── src/daemon/           `lcr daemon`: TOML configuration, polling, which workflows each change runs, scheduled runs, running them, repeating re-runs, failure notices and its systemd unit
 │       ├── src/size.rs           disk sizes on the command line (`20G`, `512M`)
 │       ├── src/stop.rs           Ctrl+C and SIGTERM: the first cancels cleanly, the second quits
 │       └── src/run.rs            `lcr run`: a workflow on the local checkout
@@ -334,7 +335,7 @@ GitHub's **Run workflow** button is not supported: it creates a GitHub Actions r
 
 ### Watch repositories
 
-`lcr daemon` watches the repositories listed in `~/.config/lcr/daemon.toml` (see [`examples/daemon.toml`](examples/daemon.toml) for every setting), decides for each push and pull request which workflows GitHub would run, runs them in Docker and reports every job as a check run of the App on the commit. It reads those workflows from GitHub at the commit of the event, so no local checkout is needed: the pushed commit for a push and the test merge commit for a pull request, exactly as GitHub does. Commits whose message says `[skip ci]` (or `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, or a `skip-checks: true` trailer) run nothing, and pull requests with conflicts run nothing either.
+`lcr daemon` watches the repositories listed in `~/.config/lcr/daemon.toml` (see [`examples/daemon.toml`](examples/daemon.toml) for every setting), decides for each push, pull request and `schedule` which workflows GitHub would run, runs them in Docker and reports every job as a check run of the App on the commit. It reads those workflows from GitHub at the commit of the event, so no local checkout is needed: the pushed commit for a push and the test merge commit for a pull request, exactly as GitHub does. Commits whose message says `[skip ci]` (or `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, or a `skip-checks: true` trailer) run nothing, and pull requests with conflicts run nothing either.
 
 ```toml
 app-id = 1234567
@@ -362,6 +363,13 @@ you/your-repo#1 success (success 1)
 ```
 
 Unlike `lcr run`, each job starts from an empty workspace, as on GitHub, and its own `actions/checkout` downloads the code with the job's `GITHUB_TOKEN`. Pull requests run on GitHub's test merge commit (`refs/pull/<n>/merge`) and their checks show up on the head of the branch. Several runs go at once, and `max-jobs` caps the jobs of all of them together. Pull requests from forks and Dependabot branches get a read-only token, no secrets and no dependency cache. A repository's snapshot is only saved once every run its changes started has finished, so a daemon stopped half-way runs those changes again when it comes back, and a change it cannot handle yet (a pull request whose merge commit GitHub is still preparing, or GitHub being unreachable) is retried on the next poll. Ctrl+C or SIGTERM cancels the running jobs, letting their `always()` steps run, closes their checks as cancelled and closes the runs still waiting for a concurrency group; a second signal quits at once.
+
+Workflows with `on: schedule` run too, on the latest commit of the default branch as on GitHub, with their checks on that commit and `github.event.schedule` set to the cron that fired. Cron expressions follow GitHub's POSIX syntax in UTC (`*`, lists, ranges, steps, `JAN`–`DEC` and `SUN`–`SAT`); a broken one makes the workflow invalid, naming `on.schedule[0].cron`. Unlike GitHub, a slot is not lost when the machine was off: the daemon keeps, per cron, how far it has looked, and on start it runs a missed slot **once**, however many were missed (three days off are one deploy, not three). A cron that appears in a new commit waits for its next slot instead of catching up on hours before it existed:
+
+```console
+you/your-site: schedule `17 5 * * *` at 2026-12-10 05:17 UTC, missed while lcr was not running (main at 24660bb)
+  run        .github/workflows/deploy.yml — Build & deploy (1 job)
+```
 
 The **Re-run** buttons of its checks work too. For a week after a run, the daemon keeps polling the app's check suite on its commit (a free `304` while nothing changes, and it picks those commits up again after a restart), and when a re-run is asked for it repeats every `lcr` run on that commit from the state database: the workflow as it was at that commit, the same event payload, and `github.run_attempt` one higher. A pull request from a fork is still treated as one when it runs again.
 
