@@ -56,3 +56,9 @@ que llegar, escuchaba en un puerto aleatorio, así que ninguna regla podía abri
 - Hasta que Juan la cargue en el PC, los jobs siguen llegando a la red de casa (ADR 0024).
 - Un `lcr run` antiguo o un proceso ajeno en 47100–47109 empuja al demonio a otro puerto del
   rango; si los diez están ocupados, los jobs corren sin caché y lo dicen.
+- **User namespaces o Docker rootless (ADR 0024, punto 3): Juan decide el 2026-12-10 dejarlo
+  como está por ahora.** Root del contenedor sigue siendo root del PC, contenido por seccomp,
+  AppArmor, `no-new-privileges`, sin `NET_RAW`/`MKNOD`, sin socket de Docker, red propia y este
+  cortafuegos. Se reconsidera cuando el PC tenga más disco: `userns-remap` obliga a volver a bajar
+  las imágenes y a que lcr pueda borrar ficheros de uid remapeado en el workspace; rootless mueve
+  la red de los contenedores a `pasta`/`slirp4netns` y este cortafuegos dejaría de aplicar tal cual.
