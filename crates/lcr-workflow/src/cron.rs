@@ -262,6 +262,18 @@ fn value(text: &str, field: &Field) -> Result<u32, String> {
     Ok(parsed)
 }
 
+/// Un instante como `2026-12-10 05:17 UTC`, para los logs de los `schedule`.
+pub fn format_utc_minute(unix_seconds: u64) -> String {
+    let minute_of_epoch = unix_seconds / SECONDS_PER_MINUTE;
+    let (year, month, day) = civil_from_days(minute_of_epoch / MINUTES_PER_DAY);
+    let minute_of_day = minute_of_epoch % MINUTES_PER_DAY;
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minute_of_day / 60,
+        minute_of_day % 60
+    )
+}
+
 /// Año, mes y día del calendario gregoriano de un día contado desde 1970-01-01 (algoritmo
 /// `civil_from_days` de Howard Hinnant, sin bucles).
 fn civil_from_days(days: u64) -> (u64, u32, u32) {
@@ -317,6 +329,15 @@ mod tests {
             (2024, 2, 29)
         );
         assert_eq!(civil_from_days(at(2000, 3, 1, 0, 0) / 86_400), (2000, 3, 1));
+    }
+
+    #[test]
+    fn instants_are_written_in_utc() {
+        assert_eq!(
+            format_utc_minute(at(2026, 12, 10, 5, 17) + 42),
+            "2026-12-10 05:17 UTC"
+        );
+        assert_eq!(format_utc_minute(0), "1970-01-01 00:00 UTC");
     }
 
     #[test]

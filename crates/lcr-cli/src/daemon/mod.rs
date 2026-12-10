@@ -13,6 +13,7 @@ pub mod firewall;
 pub mod group;
 pub mod notify;
 pub mod rerun;
+pub mod schedule;
 pub mod trust;
 pub mod unit;
 
@@ -34,7 +35,9 @@ use lcr_queue::{
 };
 use lcr_results::ResultsServer;
 use lcr_workflow::graph::job_stages;
-use lcr_workflow::{DispatchInputs, TriggerDecision, Workflow, parse_workflow, skip_instruction};
+use lcr_workflow::{
+    DispatchInputs, TriggerDecision, Workflow, format_utc_minute, parse_workflow, skip_instruction,
+};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::checks::{CheckReporter, CheckSite, check_conclusion, not_run_output};
@@ -49,8 +52,9 @@ use crate::secrets::Secrets;
 use crate::size::format_size;
 
 pub use config::{DaemonConfig, RepoConfig, default_config_path};
-use event::{EventSite, check_sha, event_run_info};
+use event::{EventSite, check_sha, event_run_info, schedule_run_info};
 use rerun::{RERUN_WINDOW_DAYS, RunSeed, rerun_info, runs_to_repeat};
+use schedule::{Schedules, timetable};
 use trust::Trust;
 
 /// Vueltas que se reintenta un evento que no se pudo atender (commit de fusión aún sin calcular,
@@ -178,6 +182,8 @@ struct Watched {
     poller: RepoPoller,
     /// Los commits con checks de lcr, por si alguien pide «Re-run» (ADR 0015).
     reruns: RerunWatcher,
+    /// Los `cron` de sus workflows y hasta cuándo se han mirado (ADR 0027).
+    schedules: Schedules,
     retry: Vec<Pending>,
     /// Ejecuciones lanzadas por eventos de este repo que aún no han terminado.
     in_flight: usize,
@@ -267,11 +273,22 @@ async fn run_async(config: &DaemonConfig, args: &DaemonArgs) -> Result<(), Strin
         }
         let mut reruns = RerunWatcher::new(app.clone(), &repo.owner, &repo.name, config.app_id);
         rewatch_recent_runs(&store, &repo.full_name(), &mut reruns);
+        let schedules = match store.schedule_marks(&repo.full_name()) {
+            Ok(marks) => Schedules::from_marks(marks),
+            Err(problem) => {
+                eprintln!(
+                    "{}: scheduled runs missed while stopped are not recovered: {problem}",
+                    repo.full_name()
+                );
+                Schedules::default()
+            }
+        };
         watched.push(Watched {
             config: repo.clone(),
             installation,
             poller,
             reruns,
+            schedules,
             retry: Vec::new(),
             in_flight: 0,
             unsaved: false,
@@ -361,7 +378,7 @@ async fn watch_loop(
             if let Err(problem) = poll_repo(&watcher, index, repo).await {
                 eprintln!("{}: {problem}", repo.config.full_name());
             }
-            save_if_settled(watcher.store, repo);
+            save_if_settled(watcher.store, repo, watcher.dry_run);
         }
         if once {
             while watched.iter().any(|repo| repo.in_flight > 0) {
@@ -391,13 +408,28 @@ async fn watch_loop(
 fn finished(store: &Store, watched: &mut [Watched], index: usize) {
     if let Some(repo) = watched.get_mut(index) {
         repo.in_flight = repo.in_flight.saturating_sub(1);
-        save_if_settled(store, repo);
+        // En seco no se lanza nada, así que nunca llega aquí.
+        save_if_settled(store, repo, false);
     }
 }
 
-/// Guarda la foto del repo si todo lo que trajeron sus sondeos está atendido.
-fn save_if_settled(store: &Store, repo: &mut Watched) {
-    if !repo.unsaved || repo.hold || repo.in_flight > 0 || !repo.retry.is_empty() {
+/// Guarda la foto del repo y las marcas de sus `schedule` si todo lo que trajeron sus sondeos
+/// está atendido. En seco las marcas no se guardan nunca: lo que tocó lo tiene que lanzar el
+/// demonio de verdad.
+fn save_if_settled(store: &Store, repo: &mut Watched, dry_run: bool) {
+    if repo.in_flight > 0 {
+        return;
+    }
+    if !dry_run && repo.schedules.is_unsaved() {
+        match store.replace_schedule_marks(&repo.config.full_name(), &repo.schedules.marks()) {
+            Ok(()) => repo.schedules.saved(),
+            Err(problem) => eprintln!(
+                "{}: cannot save the schedule marks: {problem}",
+                repo.config.full_name()
+            ),
+        }
+    }
+    if !repo.unsaved || repo.hold || !repo.retry.is_empty() {
         return;
     }
     let Some(snapshot) = repo.poller.snapshot() else {
@@ -489,7 +521,95 @@ async fn poll_repo(watcher: &Watcher<'_>, index: usize, repo: &mut Watched) -> R
     for event in report.events {
         handle_event(watcher, index, repo, &token, event, 0).await;
     }
+    poll_schedules(watcher, index, repo, &token).await;
     poll_reruns(watcher, index, repo, &token).await
+}
+
+/// Lanza los `schedule` a los que les ha llegado la hora, en la punta de la rama por defecto,
+/// como GitHub. El horario se relee solo cuando esa punta se mueve.
+async fn poll_schedules(
+    watcher: &Watcher<'_>,
+    index: usize,
+    repo: &mut Watched,
+    token: &AccessToken,
+) {
+    let name = repo.config.full_name();
+    let Some(snapshot) = repo.poller.snapshot() else {
+        return;
+    };
+    let default_branch = snapshot.default_branch.clone();
+    let Some(head) = snapshot.branches.get(&default_branch).cloned() else {
+        return;
+    };
+    let now = seconds_now();
+    if repo.schedules.head() != Some(head.as_str()) {
+        let files = match watcher
+            .app
+            .workflow_files(token, &repo.config.owner, &repo.config.name, &head)
+            .await
+        {
+            Ok(files) => files,
+            Err(problem) => {
+                // Sin horario nuevo no se mueven las marcas: se reintenta en la vuelta siguiente.
+                eprintln!(
+                    "{name}: cannot read the scheduled workflows at {}: {problem}",
+                    short(&head)
+                );
+                return;
+            }
+        };
+        let table = timetable(&head, &files, &repo.config);
+        for problem in &table.problems {
+            println!("{name}: its schedule is not read: {problem}");
+        }
+        repo.schedules.set_timetable(table, now);
+    }
+    for due in repo.schedules.due(now) {
+        let scheduled = due.scheduled;
+        let late = if now.saturating_sub(due.slot) >= 5 * 60 {
+            ", missed while lcr was not running"
+        } else {
+            ""
+        };
+        println!(
+            "{name}: schedule `{}` at {}{late} ({default_branch} at {})",
+            scheduled.cron,
+            format_utc_minute(due.slot),
+            short(&head)
+        );
+        let verb = if watcher.dry_run {
+            "would run"
+        } else {
+            "run      "
+        };
+        println!(
+            "  {verb}  {} — {} ({})",
+            scheduled.workflow_path,
+            scheduled.workflow_name,
+            crate::plural(scheduled.workflow.jobs.len(), "job")
+        );
+        if watcher.dry_run {
+            continue;
+        }
+        let site = EventSite {
+            repository: &name,
+            default_branch: &default_branch,
+            commit: &head,
+        };
+        let request = RunRequest {
+            repo: index,
+            run: schedule_run_info(&site, scheduled.cron.expression(), scheduled.workflow_name),
+            workflow: scheduled.workflow,
+            workflow_path: scheduled.workflow_path,
+            head_sha: head.clone(),
+            installation: repo.installation.clone(),
+            from_fork: false,
+        };
+        repo.reruns.watch(&request.head_sha, seconds_now());
+        if watcher.requests.send(request).is_ok() {
+            repo.in_flight += 1;
+        }
+    }
 }
 
 /// Mira si alguien ha pedido «Re-run» en los commits con checks de lcr y repite sus ejecuciones.

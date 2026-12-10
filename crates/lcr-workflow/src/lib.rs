@@ -21,7 +21,7 @@ pub use action::{
     ACTION_MANIFEST_NAMES, ActionInput, ActionManifest, ActionOutput, ActionRuns, CompositeAction,
     DockerAction, DockerImage, NodeAction, parse_action,
 };
-pub use cron::{CronError, CronSchedule};
+pub use cron::{CronError, CronSchedule, format_utc_minute};
 pub use dispatch::{DispatchInputs, resolve_dispatch_inputs};
 pub use error::WorkflowError;
 pub use model::*;

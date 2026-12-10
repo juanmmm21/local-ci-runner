@@ -29,16 +29,8 @@ pub fn check_sha(event: &PolledEvent) -> &str {
 
 /// El `RunInfo` del evento. `run_id` y `run_number` quedan a 0: los pone el historial.
 pub fn event_run_info(site: &EventSite<'_>, event: &PolledEvent, workflow: String) -> RunInfo {
-    let (owner, name) = site
-        .repository
-        .split_once('/')
-        .unwrap_or((site.repository, site.repository));
-    let repository = json!({
-        "full_name": site.repository,
-        "name": name,
-        "owner": { "login": owner },
-        "default_branch": site.default_branch,
-    });
+    let owner = repository_owner(site);
+    let repository = repository_payload(site);
     let (git_ref, payload, head_ref, base_ref) = match &event.event {
         RepoEvent::Push {
             git_ref,
@@ -105,6 +97,49 @@ pub fn event_run_info(site: &EventSite<'_>, event: &PolledEvent, workflow: Strin
     }
 }
 
+/// El `RunInfo` de un `schedule`: como en GitHub, en la punta de la rama por defecto
+/// (`site.commit`), con el `cron` que tocó en `github.event.schedule`. GitHub pone de `actor` a
+/// quien tocó el `cron` por última vez; el sondeo no lo sabe y usa al dueño del repo.
+pub fn schedule_run_info(site: &EventSite<'_>, cron: &str, workflow: String) -> RunInfo {
+    RunInfo {
+        repository: site.repository.to_owned(),
+        sha: site.commit.to_owned(),
+        git_ref: format!("refs/heads/{}", site.default_branch),
+        event_name: "schedule".to_owned(),
+        event: json!({
+            "schedule": cron,
+            "repository": repository_payload(site),
+        }),
+        actor: repository_owner(site).to_owned(),
+        workflow,
+        run_id: 0,
+        run_number: 0,
+        run_attempt: 1,
+        head_ref: None,
+        base_ref: None,
+        server_url: "https://github.com".to_owned(),
+    }
+}
+
+fn repository_owner<'a>(site: &EventSite<'a>) -> &'a str {
+    site.repository
+        .split_once('/')
+        .map_or(site.repository, |(owner, _)| owner)
+}
+
+fn repository_payload(site: &EventSite<'_>) -> JsonValue {
+    let name = site
+        .repository
+        .split_once('/')
+        .map_or(site.repository, |(_, name)| name);
+    json!({
+        "full_name": site.repository,
+        "name": name,
+        "owner": { "login": repository_owner(site) },
+        "default_branch": site.default_branch,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use lcr_github::{PullRequest, PullRequestAction};
@@ -136,6 +171,19 @@ mod tests {
         assert_eq!(run.event["repository"]["default_branch"], "main");
         assert_eq!(run.actor, "juanmmm21");
         assert_eq!(check_sha(&event), SITE.commit);
+    }
+
+    #[test]
+    fn a_schedule_runs_on_the_default_branch_with_its_cron() {
+        let run = schedule_run_info(&SITE, "17 5 * * *", "Build & deploy".into());
+        assert_eq!(run.event_name, "schedule");
+        assert_eq!(run.git_ref, "refs/heads/main");
+        assert_eq!(run.sha, SITE.commit);
+        assert_eq!(run.event["schedule"], "17 5 * * *");
+        assert_eq!(run.event["repository"]["full_name"], "juanmmm21/demo");
+        assert_eq!(run.actor, "juanmmm21");
+        assert_eq!(run.head_ref, None);
+        assert_eq!(run.workflow, "Build & deploy");
     }
 
     #[test]
