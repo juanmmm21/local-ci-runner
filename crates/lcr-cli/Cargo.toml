@@ -32,3 +32,4 @@ workspace = true
 [dev-dependencies]
 lcr-queue.workspace = true
 lcr-exec.workspace = true
+bollard.workspace = true

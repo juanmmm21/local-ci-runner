@@ -1292,6 +1292,7 @@ dependencies = [
 name = "lcr-cli"
 version = "0.1.0"
 dependencies = [
+ "bollard",
  "clap",
  "futures-util",
  "indexmap",
