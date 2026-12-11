@@ -6,7 +6,9 @@ A self-hosted runner for GitHub Actions written in Rust, built around its own wo
 
 GitHub's hosted runners are convenient until the free minutes run out on private repositories. The official self-hosted runner is the obvious alternative, but it only picks up jobs whose workflow says `runs-on: self-hosted`, which means editing every workflow in every repository, and it speaks a private protocol with GitHub.
 
-local-ci-runner takes the other route: it is its own workflow engine. It parses the YAML, evaluates the `${{ }}` expression language, expands matrices and orders jobs exactly the way GitHub does, so a workflow written for `ubuntu-latest` needs no changes at all. Today the command-line tool, `lcr`, validates workflows, shows the precise plan of jobs a run would produce, and runs whole workflows on a copy of your local checkout, each job in a disposable Docker container and as many at once as their `needs` and your limits allow, streaming the log as it goes: `run:` scripts as well as JavaScript, composite and Docker actions, with `actions/cache` and `Swatinem/rust-cache` saving and restoring through its own implementation of GitHub's cache service. Reporting each job back to GitHub as a check run with its log builds on this same engine.
+local-ci-runner takes the other route: it is its own workflow engine. It parses the YAML, evaluates the `${{ }}` expression language, expands matrices and orders jobs exactly the way GitHub does, so a workflow written for `ubuntu-latest` needs no changes at all. Today the command-line tool, `lcr`, validates workflows, shows the precise plan of jobs a run would produce, and runs whole workflows on a copy of your local checkout, each job in a disposable Docker container and as many at once as their `needs` and your limits allow, streaming the log as it goes: `run:` scripts as well as JavaScript, composite and Docker actions, with `actions/cache` and `Swatinem/rust-cache` saving and restoring through its own implementation of GitHub's cache service. Run as a service, `lcr daemon` watches your repositories, runs every push, pull request and scheduled workflow the same way, and reports each job back to GitHub as a check run with its steps and log, so the result shows up on the commit next to everything else:
+
+![A check run reported by local-ci-runner on a commit of this repository: every step of the Rust CI job passed, with the cached actions and dependency caches it used](docs/images/check-run.png)
 
 ## What makes it interesting
 
@@ -502,14 +504,7 @@ The notice comes from the history, like `lcr status`: the jobs that broke the ru
 
 Everything `lcr run` and the daemon run is kept in the history database, so `lcr status` answers "what has the runner been doing?" without reading the journal. It opens the database read-only, which makes it safe to use while the daemon is writing to it:
 
-```console
-$ lcr status
-nothing running · last 24 h: 1 success
-run  result     repository                 workflow  event  ref   commit   took    started
-#3   ✓ success  juanmmm21/local-ci-runner  CI        push   main  6588bc2  28s     1 h ago
-#2   ✓ success  juanmmm21/local-ci-runner  CI        push   main  eb43c13  26s     yesterday
-#1   ✓ success  juanmmm21/local-ci-runner  CI        push   main  eb43c13  1m 08s  yesterday
-```
+![lcr status listing the last deploys of a website (from a push, a manual dispatch and the daily schedule) and the detail of a CI run started by the daemon, with every step and its time](docs/images/lcr-status.png)
 
 The header counts what is queued or running now and how the last day's runs ended. `--repo NAME` (with or without the owner) and `--failed` narrow the list, and `-n` sets its length. Give a run number to see where it went wrong: every job with its steps and times, error annotations under the step that raised them, what was not supported and why, and whether the daemon started it (with the attempt, so re-runs show up) or someone ran `lcr run`. Here, a small demo workflow, run with its own history, whose second matrix leg fails:
 
