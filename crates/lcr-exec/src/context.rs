@@ -429,6 +429,9 @@ pub struct JobEnvironment {
     nested_actions: IndexMap<Vec<usize>, Result<ResolvedAction, String>>,
     /// `Some` si son los pasos de una acción compuesta.
     composite: Option<CompositeScope>,
+    /// `env` del workflow sin evaluar: con el del job, se vuelve a evaluar cuando llegan el token
+    /// o los secretos, que GitHub ya le da al `env` de esos niveles.
+    workflow_env: Env,
     /// `env` del paso que usa la compuesta (y de los que envuelven a ése): pisa a `GITHUB_ENV`
     /// y lo pisa el `env` de cada paso de dentro.
     scope_env: Env,
@@ -519,13 +522,7 @@ impl JobEnvironment {
         // Un job sin `needs` lo ve vacío, como en GitHub.
         contexts.insert("needs", needs.context());
 
-        let mut env = Env::new();
-        render_env_layer(&workflow.env, &mut env, &contexts, None, |key| {
-            format!("env.{key}")
-        })?;
-        render_env_layer(&job.env, &mut env, &contexts, None, |key| {
-            format!("jobs.{job_id}.env.{key}")
-        })?;
+        let env = render_job_env(&workflow.env, &job, &contexts)?;
 
         // `defaults.run` del job manda campo a campo sobre el del workflow.
         let defaults = Defaults {
@@ -557,6 +554,7 @@ impl JobEnvironment {
             slot_base: 0,
             nested_actions: IndexMap::new(),
             composite: None,
+            workflow_env: workflow.env.clone(),
             scope_env: Env::new(),
             runtime: None,
             workspace: None,
@@ -723,6 +721,7 @@ impl JobEnvironment {
                 git_ref,
                 outputs: manifest.outputs.clone(),
             }),
+            workflow_env: self.workflow_env.clone(),
             scope_env,
             runtime: self.runtime.clone(),
             workspace: self.workspace.clone(),
@@ -807,26 +806,28 @@ impl JobEnvironment {
 
     /// Token del job: `github.token` y `secrets.GITHUB_TOKEN`, como el que GitHub da a cada
     /// job. Como en el runner oficial, no llega a ningún paso como variable si el workflow no lo
-    /// pide. Se llama antes de entrar en compuestas (que lo heredan).
-    pub fn set_github_token(&mut self, token: Option<String>) {
+    /// pide. Se llama antes de entrar en compuestas (que lo heredan). Falla si con el token el
+    /// `env` del workflow o del job deja de evaluarse.
+    pub fn set_github_token(&mut self, token: Option<String>) -> Result<(), StepError> {
         let token = token.filter(|token| !token.is_empty());
         self.contexts.insert(
             "github",
             github_context(&self.run, &self.job.id, None, None, token.as_deref()),
         );
         self.github_token = token;
-        self.refresh_secrets_context();
+        self.refresh_secrets_context()
     }
 
     /// Secretos del repo para `secrets.NOMBRE` (nombres en mayúsculas). Solo los recibe una
     /// ejecución de confianza; decidirlo es de quien llama (ADR 0026). Como en GitHub, no llegan
-    /// a ningún paso si el workflow no los pide, y dentro de una compuesta no se ven.
-    pub fn set_secrets(&mut self, secrets: IndexMap<String, String>) {
+    /// a ningún paso si el workflow no los pide, y dentro de una compuesta no se ven. Falla si
+    /// con ellos el `env` del workflow o del job deja de evaluarse.
+    pub fn set_secrets(&mut self, secrets: IndexMap<String, String>) -> Result<(), StepError> {
         self.secrets = secrets
             .into_iter()
             .filter(|(_, value)| !value.is_empty())
             .collect();
-        self.refresh_secrets_context();
+        self.refresh_secrets_context()
     }
 
     /// Todo lo que el log del job tiene que tapar desde el principio: el token y los secretos.
@@ -837,7 +838,7 @@ impl JobEnvironment {
             .chain(self.secrets.values().map(String::as_str))
     }
 
-    fn refresh_secrets_context(&mut self) {
+    fn refresh_secrets_context(&mut self) -> Result<(), StepError> {
         let mut secrets: IndexMap<String, ExprValue> = self
             .secrets
             .iter()
@@ -847,6 +848,12 @@ impl JobEnvironment {
             secrets.insert("GITHUB_TOKEN".to_owned(), ExprValue::string(token.clone()));
         }
         self.contexts.insert("secrets", ExprValue::Object(secrets));
+        // En GitHub el `env` del workflow y del job ya ve `secrets` y `github.token`; aquí se
+        // evaluó al crear el job, sin ellos, y hay que repetirlo o se quedan vacíos.
+        if self.composite.is_none() {
+            self.env = render_job_env(&self.workflow_env, &self.job, &self.contexts)?;
+        }
+        Ok(())
     }
 
     /// Marca que el workspace ya es el checkout del repo y commit de la ejecución, como en
@@ -1952,6 +1959,18 @@ fn minutes(
         })
 }
 
+/// `env` del workflow y, encima, el del job, con los contextos del job.
+fn render_job_env(workflow_env: &Env, job: &Job, contexts: &Contexts) -> Result<Env, StepError> {
+    let mut env = Env::new();
+    render_env_layer(workflow_env, &mut env, contexts, None, |key| {
+        format!("env.{key}")
+    })?;
+    render_env_layer(&job.env, &mut env, contexts, None, |key| {
+        format!("jobs.{}.env.{key}", job.id)
+    })?;
+    Ok(env)
+}
+
 /// Evalúa una capa de `env` sobre lo acumulado: cada valor ve en `env` las capas anteriores.
 fn render_env_layer(
     layer: &Env,
@@ -2783,7 +2802,8 @@ jobs:
         }
 
         // Con token propio (la GitHub App, Fase 5) el checkout se corre de verdad.
-        env.set_github_token(Some("ghs_job".to_owned()));
+        env.set_github_token(Some("ghs_job".to_owned()))
+            .expect("env");
         assert_eq!(checkout_skip(&env, 0), None);
     }
 
@@ -2832,7 +2852,8 @@ jobs:
         assert_eq!(script(&without), "echo \"[] []\"");
         assert_eq!(without.env["GH_TOKEN"], "");
 
-        env.set_github_token(Some("ghs_job".to_owned()));
+        env.set_github_token(Some("ghs_job".to_owned()))
+            .expect("env");
         assert_eq!(env.github_token(), Some("ghs_job"));
         let with = prepare(&env, 0);
         assert_eq!(script(&with), "echo \"[ghs_job] [ghs_job]\"");
@@ -2840,7 +2861,7 @@ jobs:
         // Como en el runner oficial, solo llega a los pasos que lo piden.
         assert!(!with.env.contains_key("GITHUB_TOKEN"));
 
-        env.set_github_token(Some(String::new()));
+        env.set_github_token(Some(String::new())).expect("env");
         assert_eq!(env.github_token(), None);
         assert_eq!(script(&prepare(&env, 0)), "echo \"[] []\"");
     }
@@ -2861,9 +2882,11 @@ jobs:
         env.set_secrets(IndexMap::from([
             ("API_TOKEN".to_owned(), "s3cr3t".to_owned()),
             ("EMPTY".to_owned(), String::new()),
-        ]));
+        ]))
+        .expect("env");
         // El orden de las llamadas da igual: el token no borra los secretos ni al revés.
-        env.set_github_token(Some("ghs_job".to_owned()));
+        env.set_github_token(Some("ghs_job".to_owned()))
+            .expect("env");
         let prepared = prepare(&env, 0);
         assert_eq!(script(&prepared), "echo \"[s3cr3t] [ghs_job] []\"");
         assert_eq!(prepared.env["API"], "s3cr3t");
@@ -2873,9 +2896,53 @@ jobs:
             ["ghs_job", "s3cr3t"]
         );
 
-        env.set_secrets(IndexMap::new());
+        env.set_secrets(IndexMap::new()).expect("env");
         assert_eq!(script(&prepare(&env, 0)), "echo \"[] [ghs_job] []\"");
         assert_eq!(env.secret_values().collect::<Vec<_>>(), ["ghs_job"]);
+    }
+
+    #[test]
+    fn workflow_and_job_env_see_the_secrets_and_the_token() {
+        // Regresión: el deploy de mrtz.app (portfolio, run #12) pasaba el token de Cloudflare por
+        // el `env` del job y su `if: env.X != ''` salía siempre falso, porque ese `env` se
+        // evaluaba antes de que llegaran los secretos.
+        const DEPLOY_WORKFLOW: &str = r#"
+on: push
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TOK: ${{ secrets.TOK }}
+      BOTH: ${{ env.GH_TOKEN }}-${{ github.token }}
+    steps:
+      - if: env.TOK != ''
+        run: echo "${#TOK}"
+"#;
+        let mut env = job_env(DEPLOY_WORKFLOW, "build");
+        let steps = StepsState::default();
+        assert!(
+            !env.step_condition(0, &steps, JobStatus::Success)
+                .expect("if")
+        );
+
+        env.set_secrets(IndexMap::from([("TOK".to_owned(), "cf_token".to_owned())]))
+            .expect("env");
+        env.set_github_token(Some("ghs_job".to_owned()))
+            .expect("env");
+        assert!(
+            env.step_condition(0, &steps, JobStatus::Success)
+                .expect("if")
+        );
+        let prepared = prepare(&env, 0);
+        assert_eq!(prepared.env["TOK"], "cf_token");
+        assert_eq!(prepared.env["GH_TOKEN"], "ghs_job");
+        assert_eq!(prepared.env["BOTH"], "ghs_job-ghs_job");
+
+        // Quitarlos también se ve en el `env`, no se queda el valor de antes.
+        env.set_secrets(IndexMap::new()).expect("env");
+        assert_eq!(prepare(&env, 0).env["TOK"], "");
     }
 
     #[test]

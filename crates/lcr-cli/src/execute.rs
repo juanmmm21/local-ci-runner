@@ -491,7 +491,14 @@ async fn run_unit_inner(
                         log.note(&note);
                     }
                 }
-                environment.set_github_token(Some(issued.token.expose().to_owned()));
+                if let Err(error) =
+                    environment.set_github_token(Some(issued.token.expose().to_owned()))
+                {
+                    let error = error.to_string();
+                    remove_disposable(disposable.as_deref());
+                    not_run(JobConclusion::Failure, &error);
+                    return UnitEnd::RunnerError(error);
+                }
                 Some(issued)
             }
             Err(error) => {
@@ -504,7 +511,12 @@ async fn run_unit_inner(
         None => None,
     };
     if let Some(secrets) = shared.secrets {
-        environment.set_secrets(secrets.values.to_map());
+        if let Err(error) = environment.set_secrets(secrets.values.to_map()) {
+            let error = error.to_string();
+            remove_disposable(disposable.as_deref());
+            not_run(JobConclusion::Failure, &error);
+            return UnitEnd::RunnerError(error);
+        }
         if let Some(note) = &secrets.note {
             printer.line(&format!("  [lcr] {note}"));
             if let Some(log) = check_log.as_deref_mut() {
